@@ -1,10 +1,37 @@
-import { DEMO_VERSION } from "./build-info.js";
+import { DEMO_VERSION } from "./build-info.ts";
 import mapdataEmpty04 from "./mapdata-empty-04.jsonl";
 import mapdataHouse03 from "./mapdata-house-03.jsonl";
 import mapdataSpot01 from "./mapdata-spot-01.jsonl";
 import mapdataSpot02 from "./mapdata-spot-02.jsonl";
-import { createMockApi } from "./shared-api.js";
-import { createScenarioState, scenarioCookie, scenarioFromRequest } from "./shared-state.js";
+import { createMockApi, parsePose } from "./shared-api.ts";
+import type { MockContext, MockResult, Pose } from "./shared-api.ts";
+import { createScenarioState, scenarioCookie, scenarioFromRequest } from "./shared-state.ts";
+
+// Bindings declared in wrangler.toml. Typed by hand to avoid pulling in @cloudflare/workers-types.
+interface RateLimiter {
+    limit: (options: { key: string }) => Promise<{ success: boolean }>;
+}
+
+interface Env {
+    ASSETS: { fetch: (request: Request) => Promise<Response> };
+    ANALYTICS_RATE_LIMITER?: RateLimiter;
+    DEMO_MODE?: string;
+}
+
+interface RecordingSimulation extends Pose {
+    name: string;
+    lastUpdate: number;
+}
+
+interface Session {
+    id: string;
+    api: ReturnType<typeof createMockApi>;
+    context: MockContext;
+    initializedScenario: string | null;
+    bootTime: number;
+    lastAccess: number;
+    recordingSimulation: RecordingSimulation | null;
+}
 
 const UMAMI_ENDPOINT = "https://cloud.umami.is/api/send";
 const WEBSITE_ID = "417b882b-03c5-45d2-b070-9d7b8b7855d4";
@@ -13,16 +40,16 @@ const MAX_BODY_BYTES = 64 * 1024;
 const MAX_SESSIONS = 100;
 const SESSION_TTL_MS = 60 * 60 * 1000;
 
-const randomInt = (min, max) => Math.floor(Math.random() * (max - min + 1)) + min;
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const randomInt = (min: number, max: number) => Math.floor(Math.random() * (max - min + 1)) + min;
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
-const json = (data, status = 200) =>
+const json = (data: unknown, status = 200) =>
     new Response(JSON.stringify(data), {
         status,
         headers: { "Content-Type": "application/json" },
     });
 
-const err = (message, status = 500) => json({ error: message }, status);
+const err = (message: string, status = 500) => json({ error: message }, status);
 
 const SECURITY_HEADERS = {
     "Content-Security-Policy": [
@@ -43,13 +70,13 @@ const SECURITY_HEADERS = {
     "X-Content-Type-Options": "nosniff",
 };
 
-const withSecurityHeaders = (response) => {
+const withSecurityHeaders = (response: Response) => {
     const secured = new Response(response.body, response);
     for (const [name, value] of Object.entries(SECURITY_HEADERS)) secured.headers.set(name, value);
     return secured;
 };
 
-const parseCookieValue = (cookieHeader, name) => {
+const parseCookieValue = (cookieHeader: string, name: string) => {
     for (const part of cookieHeader.split(";")) {
         const [rawName, ...rawValue] = part.trim().split("=");
         if (rawName !== name) continue;
@@ -62,10 +89,10 @@ const parseCookieValue = (cookieHeader, name) => {
     return "";
 };
 
-const sessionCookie = (id) =>
+const sessionCookie = (id: string) =>
     `${SESSION_COOKIE}=${encodeURIComponent(id)}; Path=/; Max-Age=3600; SameSite=Lax; HttpOnly; Secure`;
 
-async function checkAnalyticsRateLimit(request, env) {
+async function checkAnalyticsRateLimit(request: Request, env: Env): Promise<Response | null> {
     if (!env.ANALYTICS_RATE_LIMITER) return null;
 
     const cookieSession = parseCookieValue(request.headers.get("Cookie") ?? "", SESSION_COOKIE);
@@ -79,11 +106,11 @@ async function checkAnalyticsRateLimit(request, env) {
     });
 }
 
-async function readBodyWithLimit(request) {
+async function readBodyWithLimit(request: Request): Promise<Uint8Array<ArrayBuffer>> {
     if (!request.body) return new Uint8Array();
 
     const reader = request.body.getReader();
-    const chunks = [];
+    const chunks: Uint8Array[] = [];
     let total = 0;
     while (true) {
         const { done, value } = await reader.read();
@@ -105,14 +132,14 @@ async function readBodyWithLimit(request) {
     return body;
 }
 
-const historyFixtures = [
+const historyFixtures: [string, string][] = [
     ["mapdata-empty-04.jsonl", mapdataEmpty04],
     ["mapdata-house-03.jsonl", mapdataHouse03],
     ["mapdata-spot-01.jsonl", mapdataSpot01],
     ["mapdata-spot-02.jsonl", mapdataSpot02],
 ];
 
-async function handleCollect(request, env) {
+async function handleCollect(request: Request, env: Env): Promise<Response> {
     try {
         const url = new URL(request.url);
         const origin = request.headers.get("Origin");
@@ -179,7 +206,7 @@ const createDefaultHistory = () => {
     );
 };
 
-function resetRecordingSimulation(session) {
+function resetRecordingSimulation(session: Session) {
     const recordingFile = [...session.context.historySessions.entries()].find(
         ([, lines]) => !lines.some((line) => line.includes('"type":"summary"')),
     );
@@ -190,7 +217,7 @@ function resetRecordingSimulation(session) {
 
     const [recordingName, recordingLines] = recordingFile;
     const lastPose = [...recordingLines].reverse().find((line) => line.includes('"x":'));
-    const pos = lastPose ? JSON.parse(lastPose) : { x: 0, y: 0, t: 0, ts: 7244 };
+    const pos = parsePose(lastPose) ?? { x: 0, y: 0, t: 0, ts: 7244 };
     session.recordingSimulation = {
         name: recordingName,
         x: pos.x,
@@ -201,7 +228,7 @@ function resetRecordingSimulation(session) {
     };
 }
 
-function updateRecordingSession(session) {
+function updateRecordingSession(session: Session) {
     const recordingSimulation = session.recordingSimulation;
     if (!recordingSimulation) return;
     const elapsed = Math.floor((Date.now() - recordingSimulation.lastUpdate) / 2000);
@@ -227,21 +254,11 @@ function updateRecordingSession(session) {
     }
 }
 
-const sessions = new Map();
+const sessions = new Map<string, Session>();
 
-function createSession(id) {
-    const session = {
-        id,
-        api: null,
-        context: null,
-        initializedScenario: null,
-        bootTime: Date.now(),
-        lastAccess: Date.now(),
-        recordingSimulation: null,
-    };
-    session.context = {
-        state: {},
-        faults: {},
+function createSession(id: string): Session {
+    const context: MockContext = {
+        ...createScenarioState("ok"),
         historySessions: new Map(),
         rand: randomInt,
         sleep,
@@ -251,17 +268,25 @@ function createSession(id) {
             session.bootTime = Date.now();
         },
     };
-    session.api = createMockApi(session.context);
+    const session: Session = {
+        id,
+        api: createMockApi(context),
+        context,
+        initializedScenario: null,
+        bootTime: Date.now(),
+        lastAccess: Date.now(),
+        recordingSimulation: null,
+    };
     initScenario(session, "ok");
     return session;
 }
 
-function pruneSessions(now) {
+function pruneSessions(now: number) {
     for (const [id, session] of sessions) {
         if (now - session.lastAccess > SESSION_TTL_MS) sessions.delete(id);
     }
     while (sessions.size > MAX_SESSIONS) {
-        let oldestId = null;
+        let oldestId: string | null = null;
         let oldestAccess = Infinity;
         for (const [id, session] of sessions) {
             if (session.lastAccess < oldestAccess) {
@@ -274,7 +299,7 @@ function pruneSessions(now) {
     }
 }
 
-function getSession(request) {
+function getSession(request: Request) {
     const now = Date.now();
     pruneSessions(now);
 
@@ -296,7 +321,7 @@ function getSession(request) {
     return { session, isNew };
 }
 
-function initScenario(session, rawScenario) {
+function initScenario(session: Session, rawScenario: string) {
     const scenario = rawScenario.trim() || "ok";
     if (scenario === session.initializedScenario) return;
     const scenarioState = createScenarioState(scenario);
@@ -308,7 +333,7 @@ function initScenario(session, rawScenario) {
     resetRecordingSimulation(session);
 }
 
-function isBlockedDemoEndpoint(method, path, query) {
+function isBlockedDemoEndpoint(method: string, path: string, query: Record<string, string>) {
     if (method === "DELETE") return path !== "/api/schedule/next";
     if (method !== "POST") return false;
     if (path === "/api/firmware/update" || path === "/api/history/import") return true;
@@ -316,7 +341,7 @@ function isBlockedDemoEndpoint(method, path, query) {
     return path === "/api/power" && ["restart", "shutdown"].includes(query.action || "");
 }
 
-function scenarioForRequest(url, request) {
+function scenarioForRequest(url: URL, request: Request) {
     try {
         return scenarioFromRequest(url.searchParams, request.headers.get("Cookie") ?? "");
     } catch {
@@ -324,16 +349,16 @@ function scenarioForRequest(url, request) {
     }
 }
 
-const toWorkerResponse = (response) => {
+const toWorkerResponse = (response: MockResult) => {
     if (response === false) return err("not found", 404);
-    if (response.offline) return err("Device unreachable", 503);
-    return new Response(response.body ?? "", {
+    if ("offline" in response) return err("Device unreachable", 503);
+    return new Response(response.body, {
         status: response.status,
         headers: response.headers,
     });
 };
 
-async function handleApi(request, env) {
+async function handleApi(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     const { session, isNew } = getSession(request);
     const scenario = scenarioForRequest(url, request);
@@ -360,13 +385,13 @@ async function handleApi(request, env) {
         return response;
     }
 
-    let cachedBytes = null;
+    let cachedBytes: Uint8Array | null = null;
     const bytes = async () => {
         cachedBytes ??= await readBodyWithLimit(request);
         return cachedBytes;
     };
 
-    let response;
+    let response: Response;
     try {
         response = toWorkerResponse(
             await session.api.handle({
@@ -378,14 +403,17 @@ async function handleApi(request, env) {
             }),
         );
     } catch (error) {
-        response = error.message === "Request body too large" ? err(error.message, 413) : err("Internal error", 500);
+        response =
+            error instanceof Error && error.message === "Request body too large"
+                ? err(error.message, 413)
+                : err("Internal error", 500);
     }
     if (isNew) response.headers.append("Set-Cookie", sessionCookie(session.id));
     if (url.searchParams.has("scenario")) response.headers.append("Set-Cookie", scenarioCookie(scenario));
     return response;
 }
 
-async function serveAsset(request, env) {
+async function serveAsset(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     const scenario = url.searchParams.get("scenario");
     const rawAssetResponse = await env.ASSETS.fetch(request);
@@ -402,7 +430,7 @@ async function serveAsset(request, env) {
 }
 
 export default {
-    async fetch(request, env) {
+    async fetch(request: Request, env: Env): Promise<Response> {
         const url = new URL(request.url);
         if (request.method === "POST" && url.pathname === "/api/collect") {
             return withSecurityHeaders(await handleCollect(request, env));

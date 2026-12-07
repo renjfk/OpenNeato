@@ -15,34 +15,48 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import plugin, { __test__ } from "./oxlint_i18n_plugin.js";
+import plugin, { __test__ } from "./oxlint_i18n_plugin.ts";
+import type {
+    AstNode,
+    BoundaryOptions,
+    JSXAttribute,
+    JSXElement,
+    JSXExpressionContainer,
+    JSXIdentifier,
+    JSXText,
+    Literal,
+    Program,
+    Report,
+    RuleContext,
+    TemplateLiteral,
+} from "./oxlint_i18n_plugin.ts";
 
-function id(name) {
+function id(name: string): JSXIdentifier {
     return { type: "JSXIdentifier", name };
 }
 
-function literal(value) {
+function literal(value: Literal["value"]): Literal {
     return { type: "Literal", value };
 }
 
-function template(value, expressions = []) {
+function template(value: string, expressions: AstNode[] = []): TemplateLiteral {
     return { type: "TemplateLiteral", expressions, quasis: [{ value: { cooked: value, raw: value } }] };
 }
 
-function text(value) {
+function text(value: string): JSXText {
     return { type: "JSXText", value };
 }
 
-function expression(expressionNode) {
+function expression(expressionNode: AstNode): JSXExpressionContainer {
     return { type: "JSXExpressionContainer", expression: expressionNode };
 }
 
-function attribute(name, value) {
+function attribute(name: string, value: AstNode | null): JSXAttribute {
     return { type: "JSXAttribute", name: id(name), value };
 }
 
-function element(name, children = [], attributes = []) {
-    const node = {
+function element(name: string, children: AstNode[] = [], attributes: AstNode[] = []): JSXElement {
+    const node: JSXElement = {
         type: "JSXElement",
         openingElement: { name: id(name), attributes },
         children,
@@ -52,20 +66,20 @@ function element(name, children = [], attributes = []) {
     return node;
 }
 
-function ruleReports(options = {}) {
-    const reports = [];
-    const context = {
+function ruleReports(options: BoundaryOptions = {}) {
+    const reports: Report[] = [];
+    const context: RuleContext<BoundaryOptions> = {
         options: Object.keys(options).length > 0 ? [options] : [],
         report: (report) => reports.push(report),
     };
     return { reports, visitors: __test__.useI18nBoundaryRule.create(context) };
 }
 
-function reportIds(reports) {
+function reportIds(reports: Report[]) {
     return reports.map((report) => report.messageId);
 }
 
-function tempLocales(files) {
+function tempLocales(files: Record<string, Record<string, string>>) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "openneato-i18n-"));
     const dir = path.join(root, "locales");
     fs.mkdirSync(dir);
@@ -95,7 +109,7 @@ test("helper functions cover JSX names, text checks, literals, and filenames", (
         __test__.jsxNameName({ type: "JSXMemberExpression", object: id("Dialog"), property: id("Title") }),
         "Dialog.Title",
     );
-    assert.equal(__test__.jsxNameName({ type: "Other" }), "");
+    assert.equal(__test__.jsxNameName(literal("Other")), "");
 
     const child = text("Settings");
     element("T", [child]);
@@ -270,6 +284,26 @@ test("checkLocaleAlignment accepts absent, empty, single, and aligned locale dir
 });
 
 // Locale meaning:
+// - A locale must be a flat JSON object of strings; anything else is rejected instead of being checked as keys.
+test("readLocale rejects locale files that are not flat string maps", () => {
+    const fixture = tempLocales({});
+    const invalid = {
+        "array.json": [],
+        "nested.json": { Back: { text: "Geri" } },
+        "null.json": null,
+        "text.json": "Geri",
+    };
+    try {
+        for (const [name, json] of Object.entries(invalid)) {
+            fs.writeFileSync(path.join(fixture.dir, name), JSON.stringify(json));
+            assert.throws(() => __test__.readLocale(name, fixture.dir), /must be a flat JSON object of strings/);
+        }
+    } finally {
+        fs.rmSync(fixture.root, { recursive: true, force: true });
+    }
+});
+
+// Locale meaning:
 // - "<other>|<category>" plural keys are locale-specific (Czech needs "|few"), so they are ignored for alignment.
 test("checkLocaleAlignment ignores plural category keys", () => {
     const fixture = tempLocales({
@@ -334,7 +368,7 @@ test("checkLocaleAlignment reports extra keys and order mismatches pairwise", ()
 // - Locale alignment runs once from src/i18n/index.tsx, where npm run i18n:check points oxlint.
 // - Other files such as dashboard.tsx skip this filesystem-level check to avoid duplicate reports.
 test("locales-aligned rule only runs from the i18n entrypoint", () => {
-    const skippedReports = [];
+    const skippedReports: Report[] = [];
     const skippedVisitors = __test__.localesAlignedRule.create({
         filename: "/tmp/src/views/dashboard.tsx",
         report: (report) => skippedReports.push(report),
@@ -342,7 +376,7 @@ test("locales-aligned rule only runs from the i18n entrypoint", () => {
     skippedVisitors.Program({ type: "Program" });
     assert.deepEqual(skippedReports, []);
 
-    const reports = [];
+    const reports: Report[] = [];
     const visitors = __test__.localesAlignedRule.create({
         getFilename: () => "/tmp/src/i18n/index.tsx",
         report: (report) => reports.push(report),
@@ -350,14 +384,14 @@ test("locales-aligned rule only runs from the i18n entrypoint", () => {
     visitors.Program({ type: "Program" });
     assert.deepEqual(reports, []);
 
-    const reported = [];
+    const reported: Report[] = [];
     const reportingVisitors = __test__
         .createLocalesAlignedRule(() => ["first", "second"])
         .create({
             filename: "src/i18n/index.tsx",
             report: (report) => reported.push(report),
         });
-    const node = { type: "Program" };
+    const node: Program = { type: "Program" };
     reportingVisitors.Program(node);
     assert.deepEqual(reported, [
         { node, messageId: "localeAlignment", data: { message: "first" } },

@@ -14,7 +14,7 @@
   "jsPlugins": [
     {
       "name": "openneato-i18n",
-      "specifier": "./scripts/oxlint_i18n_plugin.js"
+      "specifier": "./scripts/oxlint_i18n_plugin.ts"
     }
   ],
   "rules": {

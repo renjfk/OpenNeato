@@ -33,6 +33,134 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+// The subset of the oxlint (ESTree) AST this plugin inspects. oxlint does not export its AST types, so they are
+// declared here as a discriminated union on `type`; nodes of any other type simply fall through every check.
+interface BaseNode {
+    parent?: AstNode | null;
+}
+
+interface JSXIdentifier extends BaseNode {
+    type: "JSXIdentifier";
+    name: string;
+}
+
+interface JSXNamespacedName extends BaseNode {
+    type: "JSXNamespacedName";
+    namespace: JSXIdentifier;
+    name: JSXIdentifier;
+}
+
+interface JSXMemberExpression extends BaseNode {
+    type: "JSXMemberExpression";
+    object: JSXIdentifier | JSXMemberExpression;
+    property: JSXIdentifier;
+}
+
+type JSXTagName = JSXIdentifier | JSXNamespacedName | JSXMemberExpression;
+
+interface JSXElement extends BaseNode {
+    type: "JSXElement";
+    openingElement: { name: JSXTagName; attributes: AstNode[] };
+    children: AstNode[];
+}
+
+interface JSXText extends BaseNode {
+    type: "JSXText";
+    value: string;
+}
+
+interface JSXExpressionContainer extends BaseNode {
+    type: "JSXExpressionContainer";
+    expression: AstNode;
+}
+
+interface JSXAttribute extends BaseNode {
+    type: "JSXAttribute";
+    name: JSXIdentifier | JSXNamespacedName;
+    value: AstNode | null;
+}
+
+interface Literal extends BaseNode {
+    type: "Literal";
+    value: string | number | boolean | null;
+}
+
+interface TemplateLiteral extends BaseNode {
+    type: "TemplateLiteral";
+    expressions: AstNode[];
+    quasis: { value: { cooked?: string | null; raw: string } }[];
+}
+
+interface Program extends BaseNode {
+    type: "Program";
+}
+
+type AstNode =
+    | JSXIdentifier
+    | JSXNamespacedName
+    | JSXMemberExpression
+    | JSXElement
+    | JSXText
+    | JSXExpressionContainer
+    | JSXAttribute
+    | Literal
+    | TemplateLiteral
+    | Program;
+
+type LiteralSource = (Literal & { value: string }) | TemplateLiteral;
+
+interface Report {
+    node: AstNode;
+    messageId: string;
+    data?: Record<string, string>;
+}
+
+interface FilenameContext {
+    filename?: string;
+    getFilename?: () => string;
+    sourceCode?: { filename?: string; physicalFilename?: string };
+}
+
+// Options are validated by oxlint against the rule's meta.schema before create() runs.
+interface RuleContext<Options = never> extends FilenameContext {
+    options?: Options[];
+    report: (report: Report) => void;
+}
+
+interface Rule<Options, Visitors> {
+    meta: Record<string, unknown>;
+    create: (context: RuleContext<Options>) => Visitors;
+}
+
+interface BoundaryVisitors {
+    JSXText: (node: JSXText) => void;
+    JSXExpressionContainer: (node: JSXExpressionContainer) => void;
+    JSXAttribute: (node: JSXAttribute) => void;
+    JSXElement: (node: JSXElement) => void;
+}
+
+interface ProgramVisitors {
+    Program: (node: Program) => void;
+}
+
+interface BoundaryOptions {
+    allowedText?: string[];
+    ignoredElements?: string[];
+    translatableAttributes?: string[];
+}
+
+interface Locale {
+    fileName: string;
+    filePath: string;
+    json: Record<string, string>;
+}
+
+interface Mismatch {
+    index: number;
+    actual: string;
+    expected: string;
+}
+
 const TEXT_RE = /[A-Za-z]/;
 const ENTITY_OR_SYMBOL_RE = /^(?:\s|&[A-Za-z]+;|[.,:;()%+\-*/<>|?])+$|^[xX]$/;
 const INLINE_UNIT_RE = /^[()\s,.-]*(?:%|C|V|m|mA|mAh|KB|MB|GB|RPM|dBm|mW)(?:&[A-Za-z]+;)?[()\s,.-]*$/;
@@ -56,7 +184,7 @@ const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const projectRoot = path.join(scriptDir, "..");
 const localesDir = path.join(projectRoot, "src", "i18n", "locales");
 
-function jsxNameName(name) {
+function jsxNameName(name: AstNode | null | undefined): string {
     if (!name) return "";
     if (name.type === "JSXIdentifier") return name.name;
     if (name.type === "JSXNamespacedName") return `${jsxNameName(name.namespace)}:${jsxNameName(name.name)}`;
@@ -64,7 +192,7 @@ function jsxNameName(name) {
     return "";
 }
 
-function isInsideElement(node, names) {
+function isInsideElement(node: AstNode, names: Set<string>): boolean {
     let current = node.parent;
     while (current) {
         if (current.type === "JSXElement" && names.has(jsxNameName(current.openingElement.name))) return true;
@@ -73,27 +201,27 @@ function isInsideElement(node, names) {
     return false;
 }
 
-function hasText(value) {
+function hasText(value: unknown): value is string {
     return typeof value === "string" && TEXT_RE.test(value);
 }
 
-function normalizeText(value) {
+function normalizeText(value: string): string {
     return value.trim().replace(/\s+/g, " ");
 }
 
-function isIgnorableJsxText(value) {
+function isIgnorableJsxText(value: string): boolean {
     const text = value.trim();
     return ENTITY_OR_SYMBOL_RE.test(text) || INLINE_UNIT_RE.test(text);
 }
 
-function isLiteralSourceExpression(expression) {
+function isLiteralSourceExpression(expression: AstNode): expression is LiteralSource {
     return (
         (expression.type === "Literal" && typeof expression.value === "string") ||
         (expression.type === "TemplateLiteral" && expression.expressions.length === 0)
     );
 }
 
-function literalSourceText(expression) {
+function literalSourceText(expression: AstNode): string {
     if (expression.type === "Literal" && typeof expression.value === "string") return expression.value;
     if (expression.type === "TemplateLiteral" && expression.expressions.length === 0) {
         return expression.quasis.map((quasi) => quasi.value.cooked ?? quasi.value.raw).join("");
@@ -101,7 +229,7 @@ function literalSourceText(expression) {
     return "";
 }
 
-function literalAttributeText(value) {
+function literalAttributeText(value: AstNode | null | undefined): string {
     if (!value) return "";
     if (value.type === "Literal") return String(value.value ?? "");
     if (value.type === "JSXExpressionContainer" && isLiteralSourceExpression(value.expression)) {
@@ -110,7 +238,7 @@ function literalAttributeText(value) {
     return "";
 }
 
-function contextFilename(context) {
+function contextFilename(context: FilenameContext): string {
     return (
         context.filename ??
         context.getFilename?.() ??
@@ -120,19 +248,30 @@ function contextFilename(context) {
     ).replace(/\\/g, "/");
 }
 
-function firstMismatch(actual, expected) {
+function firstMismatch(actual: string[], expected: string[]): Mismatch | null {
     for (let i = 0; i < actual.length; i++) {
         if (actual[i] !== expected[i]) return { index: i, actual: actual[i], expected: expected[i] };
     }
     return null;
 }
 
-function readLocale(fileName, directory = localesDir) {
-    const filePath = path.join(directory, fileName);
-    return { fileName, filePath, json: JSON.parse(fs.readFileSync(filePath, "utf8")) };
+function isStringRecord(value: unknown): value is Record<string, string> {
+    return (
+        typeof value === "object" &&
+        value !== null &&
+        !Array.isArray(value) &&
+        Object.values(value).every((entry) => typeof entry === "string")
+    );
 }
 
-function checkLocaleAlignment(directory = localesDir, root = projectRoot) {
+function readLocale(fileName: string, directory = localesDir): Locale {
+    const filePath = path.join(directory, fileName);
+    const json: unknown = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    if (!isStringRecord(json)) throw new Error(`${filePath} must be a flat JSON object of strings`);
+    return { fileName, filePath, json };
+}
+
+function checkLocaleAlignment(directory = localesDir, root = projectRoot): string[] {
     if (!fs.existsSync(directory)) return [];
 
     const localeFiles = fs
@@ -147,7 +286,7 @@ function checkLocaleAlignment(directory = localesDir, root = projectRoot) {
         const keys = Object.keys(locale.json).filter((key) => !key.includes("|"));
         return { ...locale, keys, keySet: new Set(keys) };
     });
-    const messages = [];
+    const messages: string[] = [];
 
     for (let i = 0; i < locales.length - 1; i++) {
         for (let j = i + 1; j < locales.length; j++) {
@@ -187,7 +326,7 @@ function checkLocaleAlignment(directory = localesDir, root = projectRoot) {
     return messages;
 }
 
-const useI18nBoundaryRule = {
+const useI18nBoundaryRule: Rule<BoundaryOptions, BoundaryVisitors> = {
     meta: {
         type: "problem",
         docs: {
@@ -252,7 +391,7 @@ const useI18nBoundaryRule = {
                 const name = jsxNameName(node.name);
                 if (!translatableAttrs.has(name)) return;
                 const text = literalAttributeText(node.value);
-                if (!hasText(text) || allowedText.has(normalizeText(text))) return;
+                if (!node.value || !hasText(text) || allowedText.has(normalizeText(text))) return;
                 context.report({ node: node.value, messageId: "stringAttribute", data: { name } });
             },
             JSXElement(node) {
@@ -269,7 +408,7 @@ const useI18nBoundaryRule = {
     },
 };
 
-function createLocalesAlignedRule(checkAlignment = checkLocaleAlignment) {
+function createLocalesAlignedRule(checkAlignment: () => string[] = checkLocaleAlignment): Rule<never, ProgramVisitors> {
     return {
         meta: {
             type: "problem",
@@ -297,6 +436,21 @@ function createLocalesAlignedRule(checkAlignment = checkLocaleAlignment) {
 }
 
 const localesAlignedRule = createLocalesAlignedRule();
+
+export type {
+    AstNode,
+    BoundaryOptions,
+    JSXAttribute,
+    JSXElement,
+    JSXExpressionContainer,
+    JSXIdentifier,
+    JSXText,
+    Literal,
+    Program,
+    Report,
+    RuleContext,
+    TemplateLiteral,
+};
 
 export const __test__ = {
     checkLocaleAlignment,

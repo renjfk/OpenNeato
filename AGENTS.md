@@ -23,11 +23,11 @@ Three top-level components: `firmware/` (ESP32 C/C++), `frontend/` (Preact SPA),
 - Firmware: non-blocking `loop()`, managers wired via dependency injection in `main.cpp`
 - Frontend: hash-based routing, polling hooks, dark/light theme, mobile-first, embedded in firmware via PROGMEM
 - Flash tool: Go CLI, cross-compiled via GoReleaser, uses esptool subprocess
-- Mock server: `frontend/mock/server.js` Vite plugin, `SCENARIO` constant for state switching. Reset to `"ok"` before
+- Mock server: `frontend/mock/server.ts` Vite plugin, `SCENARIO` constant for state switching. Reset to `"ok"` before
   committing.
 - Build pipeline: `npm run build` -> lint -> `jscpd` duplicate check -> `openapi-typescript` regenerates `src/types.generated.ts` from
-  `frontend/api/openapi.yaml` -> `check_api_paths.js` enforces firmware↔spec route parity -> tsc -> vite ->
-  `embed_frontend.js` generates `web_assets.h`. `frontend/api/openapi.yaml` ships as a release asset.
+  `frontend/api/openapi.yaml` -> `check_api_paths.ts` enforces firmware↔spec route parity -> tsc -> vite ->
+  `embed_frontend.ts` generates `web_assets.h`. `frontend/api/openapi.yaml` ships as a release asset.
 
 ### Data Logging
 

@@ -8,9 +8,8 @@
 #include <functional>
 #include <memory>
 #include <vector>
-#include <heatshrink_encoder.h>
-#include <heatshrink_decoder.h>
 #include "config.h"
+#include "file_store.h"
 #include "json_fields.h"
 #include "loop_task.h"
 
@@ -24,61 +23,7 @@ struct LogFileInfo : public JsonSerializable {
     size_t size = 0;
     bool compressed = false;
 
-    std::vector<Field> toFields() const override;
-};
-
-// Streaming log reader — abstracts both plain and compressed log files.
-// Returned by DataLogger::readLog(), used by web server's chunked response.
-// Caller just calls read() repeatedly until it returns 0.
-struct LogReader {
-    virtual ~LogReader() = default;
-    // Fill buffer with up to maxLen bytes, return bytes written (0 = done)
-    virtual size_t read(uint8_t *buffer, size_t maxLen) = 0;
-};
-
-// Plain text log reader — thin wrapper around filesystem File
-struct PlainLogReader : public LogReader {
-    File file;
-    explicit PlainLogReader(File f) : file(std::move(f)) {}
-    ~PlainLogReader() override {
-        if (file)
-            file.close();
-    }
-    size_t read(uint8_t *buffer, size_t maxLen) override { return file.read(buffer, maxLen); }
-};
-
-// Buffered log reader — serves file content followed by unflushed
-// in-memory buffer lines. Used for current.jsonl so the API always returns
-// complete data even between flush intervals.
-struct BufferedLogReader : public LogReader {
-    File file;
-    String tail; // Concatenated unflushed lines (with newlines)
-    size_t tailOff = 0;
-
-    BufferedLogReader(File f, String buffered) : file(std::move(f)), tail(std::move(buffered)) {}
-    ~BufferedLogReader() override {
-        if (file)
-            file.close();
-    }
-    size_t read(uint8_t *buffer, size_t maxLen) override;
-};
-
-// Compressed log reader — streaming heatshrink decompression
-struct CompressedLogReader : public LogReader {
-    File file;
-    heatshrink_decoder hsd;
-    uint8_t inBuf[512];
-    size_t inBufLen = 0;
-    size_t inBufOff = 0;
-    bool inputDone = false;
-    bool finished = false;
-
-    explicit CompressedLogReader(File f) : file(std::move(f)) { heatshrink_decoder_reset(&hsd); }
-    ~CompressedLogReader() override {
-        if (file)
-            file.close();
-    }
-    size_t read(uint8_t *buffer, size_t maxLen) override;
+    void writeFields(JsonObject& obj) const override;
 };
 
 class DataLogger : public LoopTask {
@@ -93,10 +38,10 @@ public:
     // filesystem I/O is deferred to loop().
 
     void logRequest(WebRequestMethodComposite method, const String& path, int status, unsigned long ms);
-    void logWifi(const String& event, const std::vector<Field>& extra = {});
-    void logOta(const String& event, const std::vector<Field>& extra = {});
-    void logNtp(const String& event, const std::vector<Field>& extra = {});
-    void logGenericEvent(const String& category, const std::vector<Field>& extra = {});
+    void logWifi(const String& event, const JsonObject& extra = JsonObject());
+    void logOta(const String& event, const JsonObject& extra = JsonObject());
+    void logNtp(const String& event, const JsonObject& extra = JsonObject());
+    void logGenericEvent(const String& category, const JsonObject& extra = JsonObject());
     void logNotification(const String& category, const String& message, bool success);
 
     // Log level check — returns current log level from SettingsManager.
@@ -133,43 +78,29 @@ private:
     WiFiUDP syslogUdp;
     void sendSyslog(const String& line);
 
-    void logEvent(const String& type, const std::vector<Field>& fields);
+    void logEvent(const char *type, const JsonObject& data);
+    void logTagged(const char *type, const char *tagKey, const String& tag, const JsonObject& extra);
 
     // Filesystem state
     bool fsReady = false;
 
     // -- Write buffer (non-blocking log writes) ------------------------------
     // Log lines accumulate in memory; loop() flushes them to filesystem.
-    std::vector<String> writeBuffer;
+    LineBuffer writeBuffer;
     unsigned long lastFlushMs = 0;
     size_t currentFileSize = 0; // Tracked in memory to avoid filesystem stat on every write
 
     void bufferLine(const String& jsonLine);
     void flushBuffer();
-    size_t bufferBytes() const; // Estimate total size of unflushed buffer lines
-    String snapshotBuffer() const; // Concatenate buffer lines into a single string
 
     // -- Deferred rotation ---------------------------------------------------
     // After flush detects file too large, it renames current.jsonl to a temp
     // uncompressed archive. Compression happens incrementally in loop().
     bool rotationPending = false;
     String pendingSrcPath;
-    String pendingDstPath;
+    FileCompressor compressor;
 
-    // Incremental compression state (persists across loop() calls)
-    bool compressing = false;
-    File compressSrc;
-    File compressDst;
-    heatshrink_encoder compressEncoder;
-    bool compressInputDone = false; // No more source data to read
-    size_t compressTotalIn = 0;
-    size_t compressTotalOut = 0;
-
-    void startCompression();
-    bool compressStep(); // Returns true when compression is complete
-
-    void enforceLimits();
-    Ticker enforceLimitsTicker; // Throttle enforceLimits to once per 30s instead of every 50ms tick
+    Ticker enforceLimitsTicker; // Throttle limit enforcement to once per 30s instead of every 50ms tick
 
     // -- Deferred bulk delete ------------------------------------------------
     bool bulkDeletePending = false;

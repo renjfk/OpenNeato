@@ -24,7 +24,7 @@ struct SystemHealth : public JsonSerializable {
     String localTime; // DST-aware local time string, e.g. "Sat 17:45:01"
     bool isDst = false; // true when daylight saving time is active
 
-    std::vector<Field> toFields() const override;
+    void writeFields(JsonObject& obj) const override;
 };
 
 class SystemManager : public LoopTask {

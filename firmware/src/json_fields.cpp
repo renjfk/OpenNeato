@@ -1,10 +1,9 @@
 #include "json_fields.h"
 
-String jsonEscape(const String& s) {
-    String out;
-    out.reserve(s.length() + 16);
-    for (unsigned int i = 0; i < s.length(); i++) {
-        char c = s.charAt(i);
+// Append s to out, escaped for embedding in a JSON string (", \\, newlines, control chars).
+static void appendEscaped(String& out, const char *s) {
+    for (; *s; s++) {
+        char c = *s;
         switch (c) {
             case '"':
                 out += "\\\"";
@@ -22,7 +21,7 @@ String jsonEscape(const String& s) {
                 out += "\\t";
                 break;
             default:
-                if (c < 0x20) {
+                if (static_cast<unsigned char>(c) < 0x20) {
                     char buf[8];
                     snprintf(buf, sizeof(buf), "\\u%04x", c);
                     out += buf;
@@ -32,27 +31,93 @@ String jsonEscape(const String& s) {
                 break;
         }
     }
-    return out;
 }
 
-String fieldsToJsonInner(const std::vector<Field>& fields) {
-    String json;
-    for (size_t i = 0; i < fields.size(); i++) {
-        if (i > 0)
-            json += ",";
-        json += "\"" + fields[i].key + "\":";
-        if (fields[i].type == FIELD_STRING) {
-            json += "\"" + jsonEscape(fields[i].value) + "\"";
-        } else {
-            // INT, FLOAT, BOOL all render as-is (42, 14.58, true/false)
-            json += fields[i].value;
-        }
+// -- JsonObject --------------------------------------------------------------
+
+void JsonObject::key(const char *k) {
+    if (body.length() > 0)
+        body += ',';
+    body += '"';
+    body += k;
+    body += "\":";
+}
+
+JsonObject& JsonObject::str(const char *k, const char *value) {
+    key(k);
+    body += '"';
+    appendEscaped(body, value);
+    body += '"';
+    return *this;
+}
+
+JsonObject& JsonObject::str(const char *k, const String& value) {
+    return str(k, value.c_str());
+}
+
+JsonObject& JsonObject::flag(const char *k, bool value) {
+    key(k);
+    body += value ? "true" : "false";
+    return *this;
+}
+
+JsonObject& JsonObject::real(const char *k, float value, unsigned int decimals) {
+    key(k);
+    body += String(value, decimals);
+    return *this;
+}
+
+JsonObject& JsonObject::raw(const char *k, const String& json) {
+    key(k);
+    body += json;
+    return *this;
+}
+
+JsonObject& JsonObject::merge(const JsonObject& other) {
+    if (other.body.length() == 0)
+        return *this;
+    if (body.length() > 0)
+        body += ',';
+    body += other.body;
+    return *this;
+}
+
+void JsonObject::appendDigits(unsigned long long value) {
+    char buf[24];
+    char *p = buf + sizeof(buf);
+    *--p = '\0';
+    do {
+        *--p = static_cast<char>('0' + value % 10);
+        value /= 10;
+    } while (value > 0);
+    body += p;
+}
+
+JsonObject& JsonObject::unsignedNum(const char *k, unsigned long long value) {
+    key(k);
+    appendDigits(value);
+    return *this;
+}
+
+JsonObject& JsonObject::signedNum(const char *k, long long value) {
+    key(k);
+    if (value < 0) {
+        body += '-';
+        // Negate in unsigned space so LLONG_MIN does not overflow
+        appendDigits(0ULL - static_cast<unsigned long long>(value));
+    } else {
+        appendDigits(static_cast<unsigned long long>(value));
     }
-    return json;
+    return *this;
 }
 
-String fieldsToJson(const std::vector<Field>& fields) {
-    return "{" + fieldsToJsonInner(fields) + "}";
+String JsonObject::toString() const {
+    String out;
+    out.reserve(body.length() + 2);
+    out += '{';
+    out += body;
+    out += '}';
+    return out;
 }
 
 // -- JSON parsing (inverse of serialization) ---------------------------------
@@ -232,6 +297,12 @@ const Field *findField(const std::vector<Field>& fields, const char *key) {
             return &fields[i];
     }
     return nullptr;
+}
+
+String JsonSerializable::toJson() const {
+    JsonObject obj;
+    writeFields(obj);
+    return obj.toString();
 }
 
 bool JsonSerializable::fromJson(const String& json) {

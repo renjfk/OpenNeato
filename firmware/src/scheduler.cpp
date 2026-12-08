@@ -22,7 +22,7 @@ void Scheduler::requestSkipNextClean() {
     skipNextClean = true;
     prefs.putBool(NVS_KEY_SKIP_NEXT_CLEAN, true);
     LOG("SCHED", "Next scheduled clean will be skipped");
-    dataLogger.logGenericEvent("scheduler_skip_requested", {});
+    dataLogger.logGenericEvent("scheduler_skip_requested");
 }
 
 void Scheduler::cancelSkipNextClean() {
@@ -32,7 +32,7 @@ void Scheduler::cancelSkipNextClean() {
     skipNextClean = false;
     prefs.putBool(NVS_KEY_SKIP_NEXT_CLEAN, false);
     LOG("SCHED", "Next scheduled clean will run");
-    dataLogger.logGenericEvent("scheduler_skip_cancelled", {});
+    dataLogger.logGenericEvent("scheduler_skip_cancelled");
 }
 
 bool Scheduler::isSkipNextCleanRequested() {
@@ -119,9 +119,8 @@ bool Scheduler::handleScheduledCleaning(const Settings& s, int day, int nowMins)
             skipNextClean = false;
             prefs.putBool(NVS_KEY_SKIP_NEXT_CLEAN, false);
             LOG("SCHED", "Skipping slot %s at user request", slotStr.c_str());
-            dataLogger.logGenericEvent("scheduler_skipped", {{"day", String(day), FIELD_INT},
-                                                             {"slot", slotStr, FIELD_STRING},
-                                                             {"reason", "user_request", FIELD_STRING}});
+            dataLogger.logGenericEvent("scheduler_skipped",
+                                       JsonObject().num("day", day).str("slot", slotStr).str("reason", "user_request"));
             firedSlots[si] = schedMins;
             return true;
         }
@@ -130,19 +129,19 @@ bool Scheduler::handleScheduledCleaning(const Settings& s, int day, int nowMins)
         serial.getState([this, si, day, schedMins, slotStr, restartFirst](bool ok, const RobotState& state) {
             if (!ok) {
                 LOG("SCHED", "GetState failed, cannot check robot state for slot %s", slotStr.c_str());
-                dataLogger.logGenericEvent("scheduler_state_error",
-                                           {{"day", String(day), FIELD_INT}, {"slot", slotStr, FIELD_STRING}});
+                dataLogger.logGenericEvent("scheduler_state_error", JsonObject().num("day", day).str("slot", slotStr));
                 return;
             }
 
             if (!state.isIdle()) {
                 LOG("SCHED", "Robot busy (%s / %s), skipping slot %s", state.uiState.c_str(), state.robotState.c_str(),
                     slotStr.c_str());
-                dataLogger.logGenericEvent("scheduler_skipped", {{"day", String(day), FIELD_INT},
-                                                                 {"slot", slotStr, FIELD_STRING},
-                                                                 {"reason", "busy", FIELD_STRING},
-                                                                 {"state", state.uiState, FIELD_STRING},
-                                                                 {"robotState", state.robotState, FIELD_STRING}});
+                dataLogger.logGenericEvent("scheduler_skipped", JsonObject()
+                                                                        .num("day", day)
+                                                                        .str("slot", slotStr)
+                                                                        .str("reason", "busy")
+                                                                        .str("state", state.uiState)
+                                                                        .str("robotState", state.robotState));
                 firedSlots[si] = schedMins;
                 return;
             }
@@ -150,13 +149,13 @@ bool Scheduler::handleScheduledCleaning(const Settings& s, int day, int nowMins)
             if (restartFirst) {
                 LOG("SCHED", "Restarting robot before scheduled clean (day=%d slot=%d %s)", day, si, slotStr.c_str());
                 dataLogger.logGenericEvent("scheduler_restart_before_clean",
-                                           {{"day", String(day), FIELD_INT}, {"slot", slotStr, FIELD_STRING}});
+                                           JsonObject().num("day", day).str("slot", slotStr));
 
                 serial.powerControl("restart", [this, si, day, slotStr](bool okRestart) {
                     if (!okRestart) {
                         LOG("SCHED", "Restart before clean FAILED for slot %s", slotStr.c_str());
                         dataLogger.logGenericEvent("scheduler_restart_failed",
-                                                   {{"day", String(day), FIELD_INT}, {"slot", slotStr, FIELD_STRING}});
+                                                   JsonObject().num("day", day).str("slot", slotStr));
                         return;
                     }
                     pendingCleanAfterRestart = true;
@@ -182,7 +181,7 @@ void Scheduler::handlePendingCleanAfterRestart() {
 
     if (millis() - restartIssuedAt > RESTART_BOOT_TIMEOUT_MS) {
         LOG("SCHED", "Robot boot timeout after restart, abandoning pending clean");
-        dataLogger.logGenericEvent("scheduler_boot_timeout", {});
+        dataLogger.logGenericEvent("scheduler_boot_timeout");
         clearPendingCleanAfterRestart();
         return;
     }
@@ -195,7 +194,7 @@ void Scheduler::handlePendingCleanAfterRestart() {
             return;
 
         LOG("SCHED", "Robot ready after restart, triggering clean (day=%d slot=%d)", pendingCleanDay, pendingCleanSlot);
-        dataLogger.logGenericEvent("scheduler_clean_after_restart", {{"day", String(pendingCleanDay), FIELD_INT}});
+        dataLogger.logGenericEvent("scheduler_clean_after_restart", JsonObject().num("day", pendingCleanDay));
 
         triggerClean(pendingCleanDay, pendingCleanSlot);
         clearPendingCleanAfterRestart();
@@ -216,20 +215,18 @@ void Scheduler::triggerClean(int day, int slotIndex) {
 
     if (!s.scheduleEnabled || !slot.on) {
         LOG("SCHED", "Skipping clean, schedule changed (day=%d slot=%d %s)", day, slotIndex, slotStr.c_str());
-        dataLogger.logGenericEvent("scheduler_skipped", {{"day", String(day), FIELD_INT},
-                                                         {"slot", slotStr, FIELD_STRING},
-                                                         {"reason", "schedule_changed", FIELD_STRING}});
+        dataLogger.logGenericEvent("scheduler_skipped",
+                                   JsonObject().num("day", day).str("slot", slotStr).str("reason", "schedule_changed"));
         return;
     }
 
     LOG("SCHED", "Triggering clean (day=%d slot=%d %s)", day, slotIndex, slotStr.c_str());
-    dataLogger.logGenericEvent("scheduler_trigger", {{"day", String(day), FIELD_INT}, {"slot", slotStr, FIELD_STRING}});
+    dataLogger.logGenericEvent("scheduler_trigger", JsonObject().num("day", day).str("slot", slotStr));
 
     serial.clean("house", [this, day, slotStr](bool ok) {
         LOG("SCHED", "Clean %s", ok ? "started" : "FAILED");
         if (!ok) {
-            dataLogger.logGenericEvent("scheduler_trigger_failed",
-                                       {{"day", String(day), FIELD_INT}, {"slot", slotStr, FIELD_STRING}});
+            dataLogger.logGenericEvent("scheduler_trigger_failed", JsonObject().num("day", day).str("slot", slotStr));
         }
     });
 }
@@ -248,32 +245,30 @@ void Scheduler::handleAutoRestart(const Settings& s, int day, int nowMins) {
     serial.getState([this, day, schedMins, slotStr](bool ok, const RobotState& state) {
         if (!ok) {
             LOG("SCHED", "GetState failed, cannot check robot state for auto restart %s", slotStr.c_str());
-            dataLogger.logGenericEvent("auto_restart_state_error",
-                                       {{"day", String(day), FIELD_INT}, {"slot", slotStr, FIELD_STRING}});
+            dataLogger.logGenericEvent("auto_restart_state_error", JsonObject().num("day", day).str("slot", slotStr));
             return;
         }
 
         if (!state.isIdle()) {
             LOG("SCHED", "Robot busy (%s / %s), skipping auto restart %s", state.uiState.c_str(),
                 state.robotState.c_str(), slotStr.c_str());
-            dataLogger.logGenericEvent("auto_restart_skipped", {{"day", String(day), FIELD_INT},
-                                                                {"slot", slotStr, FIELD_STRING},
-                                                                {"reason", "busy", FIELD_STRING},
-                                                                {"state", state.uiState, FIELD_STRING},
-                                                                {"robotState", state.robotState, FIELD_STRING}});
+            dataLogger.logGenericEvent("auto_restart_skipped", JsonObject()
+                                                                       .num("day", day)
+                                                                       .str("slot", slotStr)
+                                                                       .str("reason", "busy")
+                                                                       .str("state", state.uiState)
+                                                                       .str("robotState", state.robotState));
             firedAutoRestart = schedMins;
             return;
         }
 
         LOG("SCHED", "Triggering auto restart (%s)", slotStr.c_str());
-        dataLogger.logGenericEvent("auto_restart_trigger",
-                                   {{"day", String(day), FIELD_INT}, {"slot", slotStr, FIELD_STRING}});
+        dataLogger.logGenericEvent("auto_restart_trigger", JsonObject().num("day", day).str("slot", slotStr));
 
         serial.powerControl("restart", [this, day, slotStr](bool okRestart) {
             LOG("SCHED", "Maintenance restart %s", okRestart ? "started" : "FAILED");
             if (!okRestart) {
-                dataLogger.logGenericEvent("auto_restart_failed",
-                                           {{"day", String(day), FIELD_INT}, {"slot", slotStr, FIELD_STRING}});
+                dataLogger.logGenericEvent("auto_restart_failed", JsonObject().num("day", day).str("slot", slotStr));
             }
         });
 

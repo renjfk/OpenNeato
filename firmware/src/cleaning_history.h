@@ -108,15 +108,11 @@ private:
     std::set<uint32_t> visitedCells;
 
     // -- End-of-session compression (incremental, non-blocking) ---------------
-    bool compressing = false;
-    File compressSrc;
-    File compressDst;
-    heatshrink_encoder compressEncoder;
-    bool compressInputDone = false;
-    String compressSrcPath;
-    String compressDstPath;
-
-    bool compressStep(); // Returns true when done
+    FileCompressor compressor;
+    void startCompression(const String& rawPath);
+    bool isCompressing(const String& path) const {
+        return compressor.isActive() && (path == compressor.sourcePath() || path == compressor.destPath());
+    }
 
     // -- Collection lifecycle ------------------------------------------------
     void checkState();
@@ -126,8 +122,9 @@ private:
     void writeLine(const String& line); // Immediate write + flush (headers, summaries)
     void bufferLine(const String& line); // Buffer for deferred flush (pose snapshots)
     void flushWriteBuffer(); // Flush buffered lines to disk
-    std::vector<String> writeBuffer;
+    LineBuffer writeBuffer;
     unsigned long lastFlushMs = 0;
+    String sessionHeaderJson() const;
     void writeSessionHeader();
     void writeSessionSummary(int batteryEnd);
     void sampleBattery();
@@ -143,11 +140,10 @@ private:
 
     // -- Import state (separate from recording compression) -------------------
     bool importing = false;
-    File importFile;
-    heatshrink_encoder importEncoder;
+    HsWriter importWriter;
     String importFilePath; // e.g. "/history/1771683615.jsonl.hs"
     String importError;
-    size_t importBytesReceived = 0;
+    void failImport(const char *error);
 
     // Read first and last lines from a session file (decompresses .hs files)
     static void readFirstLastLines(const String& path, bool compressed, String& firstLine, String& lastLine);

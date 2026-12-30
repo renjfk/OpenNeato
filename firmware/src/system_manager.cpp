@@ -3,6 +3,7 @@
 #include <WiFi.h>
 #include <ctime>
 #include <esp_idf_version.h>
+#include <esp_netif.h>
 #include <esp_sntp.h>
 
 SystemManager::SystemManager(Preferences& prefs) : LoopTask(5000), prefs(prefs) {
@@ -126,11 +127,12 @@ void SystemManager::applyTimeConfig(const String& tz, const String& ntpServer) {
     strlcpy(server, ntpServer.c_str(), sizeof(ntpServerBuf[0]));
 
     // configTzTime() only clears the names of unused slots. lwIP would keep polling the
-    // address it resolved for them earlier, and sntp_stop() doesn't reset the current
+    // address it resolved for them earlier, and its restart doesn't reset the current
     // slot, so clear both name and address for the custom server to be the only one.
-    sntp_stop();
+    // esp_sntp_setserver() runs on the lwIP task, which esp_netif_init() starts if WiFi hasn't.
+    esp_netif_init();
     for (uint8_t i = 1; i < SNTP_MAX_SERVERS; i++)
-        sntp_setserver(i, nullptr);
+        esp_sntp_setserver(i, nullptr);
     configTzTime(tz.c_str(), server);
     LOG("SYS", "NTP applied: tz=%s server=%s", tz.c_str(), server);
 }
@@ -140,8 +142,8 @@ void SystemManager::applyTimeConfig(const String& tz, const String& ntpServer) {
 // set by name here, so an address without a name is stale.
 void SystemManager::dropStaleNtpAddresses() {
     for (uint8_t i = 0; i < SNTP_MAX_SERVERS; i++) {
-        if (!sntp_getservername(i) && !ip_addr_isany(sntp_getserver(i)))
-            sntp_setserver(i, nullptr);
+        if (!esp_sntp_getservername(i) && !ip_addr_isany(esp_sntp_getserver(i)))
+            esp_sntp_setserver(i, nullptr);
     }
 }
 

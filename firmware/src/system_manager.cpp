@@ -3,6 +3,8 @@
 #include <WiFi.h>
 #include <ctime>
 #include <esp_idf_version.h>
+#include <esp_netif.h>
+#include <esp_sntp.h>
 
 SystemManager::SystemManager(Preferences& prefs) : LoopTask(5000), prefs(prefs) {
     TaskRegistry::add(this);
@@ -11,7 +13,7 @@ SystemManager::SystemManager(Preferences& prefs) : LoopTask(5000), prefs(prefs) 
 // -- Lifecycle ---------------------------------------------------------------
 
 void SystemManager::begin() {
-    // NTP is configured by SettingsManager via applyTimezone() after settings are loaded
+    // NTP is configured by SettingsManager via applyTimeConfig() after settings are loaded
     LOG("SYS", "System manager initialized (NTP pending timezone from settings)");
 }
 
@@ -50,6 +52,8 @@ void SystemManager::feedTaskWdt() {
 }
 
 void SystemManager::tick() {
+    dropStaleNtpAddresses();
+
     // Detect NTP sync transition
     if (!ntpSynced) {
         time_t t = time(nullptr);
@@ -111,9 +115,36 @@ void SystemManager::setFallbackClock(time_t epoch) {
 
 // -- Timezone ----------------------------------------------------------------
 
-void SystemManager::applyTimezone(const String& tz) {
-    configTzTime(tz.c_str(), NTP_SERVER_1, NTP_SERVER_2);
-    LOG("SYS", "NTP timezone applied: %s", tz.c_str());
+void SystemManager::applyTimeConfig(const String& tz, const String& ntpServer) {
+    if (ntpServer.isEmpty()) {
+        configTzTime(tz.c_str(), NTP_SERVER_1, NTP_SERVER_2);
+        LOG("SYS", "NTP applied: tz=%s servers=%s,%s", tz.c_str(), NTP_SERVER_1, NTP_SERVER_2);
+        return;
+    }
+
+    ntpServerBufIdx ^= 1;
+    char *server = ntpServerBuf[ntpServerBufIdx];
+    strlcpy(server, ntpServer.c_str(), sizeof(ntpServerBuf[0]));
+
+    // configTzTime() only clears the names of unused slots. lwIP would keep polling the
+    // address it resolved for them earlier, and its restart doesn't reset the current
+    // slot, so clear both name and address for the custom server to be the only one.
+    // esp_sntp_setserver() runs on the lwIP task, which esp_netif_init() starts if WiFi hasn't.
+    esp_netif_init();
+    for (uint8_t i = 1; i < SNTP_MAX_SERVERS; i++)
+        esp_sntp_setserver(i, nullptr);
+    configTzTime(tz.c_str(), server);
+    LOG("SYS", "NTP applied: tz=%s server=%s", tz.c_str(), server);
+}
+
+// A DNS lookup that was running when the servers changed still stores its result
+// in lwIP's current slot, after applyTimeConfig() cleared it. Servers are only ever
+// set by name here, so an address without a name is stale.
+void SystemManager::dropStaleNtpAddresses() {
+    for (uint8_t i = 0; i < SNTP_MAX_SERVERS; i++) {
+        if (!esp_sntp_getservername(i) && !ip_addr_isany(esp_sntp_getserver(i)))
+            esp_sntp_setserver(i, nullptr);
+    }
 }
 
 // -- Deferred reboot ---------------------------------------------------------

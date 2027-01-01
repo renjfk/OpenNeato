@@ -142,7 +142,6 @@ enum CommandStatus {
 // NVS keys — Settings
 #define NVS_KEY_HOSTNAME "hostname"
 #define NVS_KEY_LOG_LEVEL "log_level"
-#define NVS_KEY_DEBUG "debug" // TODO: Remove after v0.5 — legacy key, migrated to log_level on first boot
 #define LOG_LEVEL_AUTO_OFF_DEBUG_MS 600000 // Auto-revert debug -> off after 10 minutes
 #define LOG_LEVEL_AUTO_OFF_INFO_MS 3600000 // Auto-revert info -> off after 1 hour
 

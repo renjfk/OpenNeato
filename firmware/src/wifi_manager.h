@@ -25,7 +25,7 @@ struct WiFiStatus : public JsonSerializable {
     bool apFallbackOnDisconnect = true;
     String lastError; // Empty when no error; otherwise human-readable failure reason
 
-    std::vector<Field> toFields() const override;
+    void writeFields(JsonObject& obj) const override;
 };
 
 // Single network result from a scan.
@@ -34,15 +34,14 @@ struct WiFiNetwork : public JsonSerializable {
     int rssi = 0;
     bool open = false;
 
-    std::vector<Field> toFields() const override;
+    void writeFields(JsonObject& obj) const override;
 };
 
 // Scan result list , wraps a vector of networks for JSON serialization.
 struct WiFiScanResult : public JsonSerializable {
     std::vector<WiFiNetwork> networks;
 
-    std::vector<Field> toFields() const override { return {}; } // Unused , toJson is overridden
-    String toJson() const;
+    String toJson() const override;
 };
 
 class WiFiManager : public LoopTask {

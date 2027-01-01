@@ -77,7 +77,7 @@ bool FirmwareManager::beginUpdate(const String& md5Hash) {
 
     LOG("FW", "Update started");
     updateInProgress = true;
-    dataLogger.logOta("start", {});
+    dataLogger.logOta("start");
 
     if (!Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH)) {
         StreamString err;
@@ -129,7 +129,7 @@ bool FirmwareManager::endUpdate() {
 
     LOG("FW", "Update successful (%zu bytes)", currentProgress);
 
-    dataLogger.logOta("end", {{"ok", "true", FIELD_BOOL}});
+    dataLogger.logOta("end", JsonObject().flag("ok", true));
 
     rebootRequestMs = millis();
     rebootPending = true;

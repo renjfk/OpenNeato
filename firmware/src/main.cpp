@@ -88,15 +88,16 @@ void setup() {
             case ARDUINO_EVENT_WIFI_STA_CONNECTED:
                 dataLogger.logWifi(
                         "connected",
-                        {{"channel", String(info.wifi_sta_connected.channel), FIELD_INT},
-                         {"ssid", String(reinterpret_cast<const char *>(info.wifi_sta_connected.ssid)), FIELD_STRING}});
+                        JsonObject()
+                                .num("channel", info.wifi_sta_connected.channel)
+                                .str("ssid", String(reinterpret_cast<const char *>(info.wifi_sta_connected.ssid))));
                 break;
             case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
-                dataLogger.logWifi("disconnected", {{"reason", String(info.wifi_sta_disconnected.reason), FIELD_INT}});
+                dataLogger.logWifi("disconnected", JsonObject().num("reason", info.wifi_sta_disconnected.reason));
                 break;
             case ARDUINO_EVENT_WIFI_STA_GOT_IP:
-                dataLogger.logWifi("got_ip", {{"ip", WiFi.localIP().toString(), FIELD_STRING},
-                                              {"rssi", String(WiFi.RSSI()), FIELD_INT}});
+                dataLogger.logWifi("got_ip",
+                                   JsonObject().str("ip", WiFi.localIP().toString()).num("rssi", WiFi.RSSI()));
                 break;
             default:
                 break;
@@ -116,7 +117,7 @@ void setup() {
     // Wire NTP sync callback: log the event
     systemManager.onNtpSync([&] {
         time_t t = time(nullptr);
-        dataLogger.logNtp("sync_ok", {{"epoch", String(static_cast<long>(t)), FIELD_INT}});
+        dataLogger.logNtp("sync_ok", JsonObject().num("epoch", static_cast<long>(t)));
     });
 
     // Initialize web server and OTA if any network interface is up , STA

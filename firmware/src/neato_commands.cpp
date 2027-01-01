@@ -149,141 +149,193 @@ static String lookupDisplayMessage(const String& raw) {
 
 // -- CSV parsing helpers -----------------------------------------------------
 
-// Find value for a given label in "Label,Value\r\n" formatted response.
-// Searches line by line, matching label prefix (case-sensitive).
-static bool findCsvValue(const String& raw, const String& label, String& value) {
+// How a "Label,Value" line's value is converted into its target field.
+enum CsvKind : uint8_t {
+    CSV_STR, // String
+    CSV_INT, // int
+    CSV_BOOL, // bool, non-zero integer = true
+    CSV_FLOAT, // float
+    CSV_HEX, // int, hexadecimal
+    CSV_ON, // bool, "ON" = true (case-insensitive)
+    CSV_OFF, // bool, "OFF" = true (case-insensitive)
+    CSV_LAST_INT, // int from the last comma-separated column
+    CSV_LAST_MILLI, // float from the last column, divided by 1000 (mV -> V, m°C -> °C)
+};
+
+struct CsvField {
+    const char *label;
+    CsvKind kind;
+    void *target;
+};
+
+static String csvLastField(const String& value) {
+    int comma = value.lastIndexOf(',');
+    if (comma < 0)
+        return value;
+    String last = value.substring(comma + 1);
+    last.trim();
+    return last;
+}
+
+static void storeCsvValue(const CsvField& field, const String& value) {
+    switch (field.kind) {
+        case CSV_STR:
+            *static_cast<String *>(field.target) = value;
+            break;
+        case CSV_INT:
+            *static_cast<int *>(field.target) = value.toInt();
+            break;
+        case CSV_BOOL:
+            *static_cast<bool *>(field.target) = value.toInt() != 0;
+            break;
+        case CSV_FLOAT:
+            *static_cast<float *>(field.target) = value.toFloat();
+            break;
+        case CSV_HEX:
+            *static_cast<int *>(field.target) = static_cast<int>(strtol(value.c_str(), nullptr, 16));
+            break;
+        case CSV_ON:
+        case CSV_OFF:
+            *static_cast<bool *>(field.target) = value.equalsIgnoreCase(field.kind == CSV_ON ? "ON" : "OFF");
+            break;
+        case CSV_LAST_INT:
+        case CSV_LAST_MILLI: {
+            String last = csvLastField(value);
+            if (field.kind == CSV_LAST_INT)
+                *static_cast<int *>(field.target) = last.toInt();
+            else
+                *static_cast<float *>(field.target) = last.toFloat() / 1000.0f;
+            break;
+        }
+    }
+}
+
+// Parse a "Label,Value\r\n" formatted response in a single pass, storing each
+// labelled value into its field. Labels match exactly (case-sensitive); the first
+// occurrence wins. Returns a bitmask of the fields that were found (bit i = fields[i]).
+template<size_t N>
+static uint32_t parseCsvFields(const String& raw, const CsvField (&fields)[N]) {
+    static_assert(N <= 32, "too many fields for the match mask");
+    uint32_t found = 0;
     int pos = 0;
-    while (pos < static_cast<int>(raw.length())) {
+    int len = static_cast<int>(raw.length());
+    while (pos < len) {
         int lineEnd = raw.indexOf('\n', pos);
         if (lineEnd < 0)
-            lineEnd = raw.length();
-
+            lineEnd = len;
         String line = raw.substring(pos, lineEnd);
-        line.trim();
-
-        int comma = line.indexOf(',');
-        if (comma > 0) {
-            String key = line.substring(0, comma);
-            key.trim();
-            if (key == label) {
-                value = line.substring(comma + 1);
-                value.trim();
-                // Strip trailing commas (GetAnalogSensors and GetVersion formats
-                // may have one or more trailing commas for empty fields)
-                while (value.endsWith(",")) {
-                    value = value.substring(0, value.length() - 1);
-                }
-                return true;
-            }
-        }
         pos = lineEnd + 1;
+
+        line.trim();
+        int comma = line.indexOf(',');
+        if (comma <= 0)
+            continue;
+        String key = line.substring(0, comma);
+        key.trim();
+        for (size_t i = 0; i < N; i++) {
+            if ((found & (1UL << i)) || key != fields[i].label)
+                continue;
+            String value = line.substring(comma + 1);
+            value.trim();
+            // GetAnalogSensors and GetVersion may have trailing commas for empty fields
+            while (value.endsWith(","))
+                value.remove(value.length() - 1);
+            storeCsvValue(fields[i], value);
+            found |= 1UL << i;
+            break;
+        }
     }
-    return false;
+    return found;
 }
 
-// -- toFields() implementations ----------------------------------------------
+// -- JSON serialization ------------------------------------------------------
 
-std::vector<Field> VersionData::toFields() const {
-    return {
-            {"modelName", modelName, FIELD_STRING},
-            {"serialNumber", serialNumber, FIELD_STRING},
-            {"softwareVersion", softwareVersion, FIELD_STRING},
-            {"ldsVersion", ldsVersion, FIELD_STRING},
-            {"ldsSerial", ldsSerial, FIELD_STRING},
-            {"mainBoardVersion", mainBoardVersion, FIELD_STRING},
-            {"smartBatteryAuthorization", String(smartBatteryAuthorization), FIELD_INT},
-            {"smartBatteryDataVersion", String(smartBatteryDataVersion), FIELD_INT},
-            {"smartBatteryChemistry", smartBatteryChemistry, FIELD_STRING},
-            {"smartBatteryDeviceName", smartBatteryDeviceName, FIELD_STRING},
-            {"smartBatteryManufacturerName", smartBatteryManufacturerName, FIELD_STRING},
-            {"smartBatteryMfgDate", smartBatteryMfgDate, FIELD_STRING},
-            {"smartBatterySerialNumber", smartBatterySerialNumber, FIELD_STRING},
-            {"smartBatterySoftwareVersion", smartBatterySoftwareVersion, FIELD_STRING},
-    };
+void VersionData::writeFields(JsonObject& obj) const {
+    obj.str("modelName", modelName)
+            .str("serialNumber", serialNumber)
+            .str("softwareVersion", softwareVersion)
+            .str("ldsVersion", ldsVersion)
+            .str("ldsSerial", ldsSerial)
+            .str("mainBoardVersion", mainBoardVersion)
+            .num("smartBatteryAuthorization", smartBatteryAuthorization)
+            .num("smartBatteryDataVersion", smartBatteryDataVersion)
+            .str("smartBatteryChemistry", smartBatteryChemistry)
+            .str("smartBatteryDeviceName", smartBatteryDeviceName)
+            .str("smartBatteryManufacturerName", smartBatteryManufacturerName)
+            .str("smartBatteryMfgDate", smartBatteryMfgDate)
+            .str("smartBatterySerialNumber", smartBatterySerialNumber)
+            .str("smartBatterySoftwareVersion", smartBatterySoftwareVersion);
 }
 
-std::vector<Field> ChargerData::toFields() const {
-    return {
-            {"fuelPercent", String(fuelPercent), FIELD_INT},
-            {"batteryOverTemp", batteryOverTemp ? "true" : "false", FIELD_BOOL},
-            {"chargingActive", chargingActive ? "true" : "false", FIELD_BOOL},
-            {"chargingEnabled", chargingEnabled ? "true" : "false", FIELD_BOOL},
-            {"confidOnFuel", confidOnFuel ? "true" : "false", FIELD_BOOL},
-            {"onReservedFuel", onReservedFuel ? "true" : "false", FIELD_BOOL},
-            {"emptyFuel", emptyFuel ? "true" : "false", FIELD_BOOL},
-            {"batteryFailure", batteryFailure ? "true" : "false", FIELD_BOOL},
-            {"extPwrPresent", extPwrPresent ? "true" : "false", FIELD_BOOL},
-            {"vBattV", String(vBattV, 2), FIELD_FLOAT},
-            {"vExtV", String(vExtV, 2), FIELD_FLOAT},
-            {"chargerMAH", String(chargerMAH), FIELD_INT},
-            {"dischargeMAH", String(dischargeMAH), FIELD_INT},
-    };
+void ChargerData::writeFields(JsonObject& obj) const {
+    obj.num("fuelPercent", fuelPercent)
+            .flag("batteryOverTemp", batteryOverTemp)
+            .flag("chargingActive", chargingActive)
+            .flag("chargingEnabled", chargingEnabled)
+            .flag("confidOnFuel", confidOnFuel)
+            .flag("onReservedFuel", onReservedFuel)
+            .flag("emptyFuel", emptyFuel)
+            .flag("batteryFailure", batteryFailure)
+            .flag("extPwrPresent", extPwrPresent)
+            .real("vBattV", vBattV, 2)
+            .real("vExtV", vExtV, 2)
+            .num("chargerMAH", chargerMAH)
+            .num("dischargeMAH", dischargeMAH);
 }
 
-std::vector<Field> BatteryAnalogData::toFields() const {
-    return {
-            {"batteryVoltageV", String(batteryVoltageV, 3), FIELD_FLOAT},
-            {"batteryCurrentMA", String(batteryCurrentMA), FIELD_INT},
-            {"batteryTemperatureC", String(batteryTemperatureC, 2), FIELD_FLOAT},
-            {"externalVoltageV", String(externalVoltageV, 3), FIELD_FLOAT},
-    };
+void BatteryAnalogData::writeFields(JsonObject& obj) const {
+    obj.real("batteryVoltageV", batteryVoltageV, 3)
+            .num("batteryCurrentMA", batteryCurrentMA)
+            .real("batteryTemperatureC", batteryTemperatureC, 2)
+            .real("externalVoltageV", externalVoltageV, 3);
 }
 
-std::vector<Field> BatteryWarrantyData::toFields() const {
-    return {
-            {"cumulativeCleaningTimeSeconds", String(cumulativeCleaningTimeSeconds), FIELD_INT},
-            {"cumulativeBatteryCycles", String(cumulativeBatteryCycles), FIELD_INT},
-            {"validationCode", validationCode, FIELD_STRING},
-    };
+void BatteryWarrantyData::writeFields(JsonObject& obj) const {
+    obj.num("cumulativeCleaningTimeSeconds", cumulativeCleaningTimeSeconds)
+            .num("cumulativeBatteryCycles", cumulativeBatteryCycles)
+            .str("validationCode", validationCode);
 }
 
-std::vector<Field> DigitalSensorData::toFields() const {
-    return {
-            {"dcJackIn", dcJackIn ? "true" : "false", FIELD_BOOL},
-            {"dustbinIn", dustbinIn ? "true" : "false", FIELD_BOOL},
-            {"leftWheelExtended", leftWheelExtended ? "true" : "false", FIELD_BOOL},
-            {"rightWheelExtended", rightWheelExtended ? "true" : "false", FIELD_BOOL},
-            {"lSideBit", lSideBit ? "true" : "false", FIELD_BOOL},
-            {"lFrontBit", lFrontBit ? "true" : "false", FIELD_BOOL},
-            {"lLdsBit", lLdsBit ? "true" : "false", FIELD_BOOL},
-            {"rSideBit", rSideBit ? "true" : "false", FIELD_BOOL},
-            {"rFrontBit", rFrontBit ? "true" : "false", FIELD_BOOL},
-            {"rLdsBit", rLdsBit ? "true" : "false", FIELD_BOOL},
-    };
+void DigitalSensorData::writeFields(JsonObject& obj) const {
+    obj.flag("dcJackIn", dcJackIn)
+            .flag("dustbinIn", dustbinIn)
+            .flag("leftWheelExtended", leftWheelExtended)
+            .flag("rightWheelExtended", rightWheelExtended)
+            .flag("lSideBit", lSideBit)
+            .flag("lFrontBit", lFrontBit)
+            .flag("lLdsBit", lLdsBit)
+            .flag("rSideBit", rSideBit)
+            .flag("rFrontBit", rFrontBit)
+            .flag("rLdsBit", rLdsBit);
 }
 
-std::vector<Field> MotorData::toFields() const {
-    return {
-            {"brushRPM", String(brushRPM), FIELD_INT},
-            {"brushMA", String(brushMA), FIELD_INT},
-            {"vacuumRPM", String(vacuumRPM), FIELD_INT},
-            {"vacuumMA", String(vacuumMA), FIELD_INT},
-            {"leftWheelRPM", String(leftWheelRPM), FIELD_INT},
-            {"leftWheelLoad", String(leftWheelLoad), FIELD_INT},
-            {"leftWheelPositionMM", String(leftWheelPositionMM), FIELD_INT},
-            {"leftWheelSpeed", String(leftWheelSpeed), FIELD_INT},
-            {"rightWheelRPM", String(rightWheelRPM), FIELD_INT},
-            {"rightWheelLoad", String(rightWheelLoad), FIELD_INT},
-            {"rightWheelPositionMM", String(rightWheelPositionMM), FIELD_INT},
-            {"rightWheelSpeed", String(rightWheelSpeed), FIELD_INT},
-            {"sideBrushMA", String(sideBrushMA), FIELD_INT},
-            {"laserRPM", String(laserRPM), FIELD_INT},
-    };
+void MotorData::writeFields(JsonObject& obj) const {
+    obj.num("brushRPM", brushRPM)
+            .num("brushMA", brushMA)
+            .num("vacuumRPM", vacuumRPM)
+            .num("vacuumMA", vacuumMA)
+            .num("leftWheelRPM", leftWheelRPM)
+            .num("leftWheelLoad", leftWheelLoad)
+            .num("leftWheelPositionMM", leftWheelPositionMM)
+            .num("leftWheelSpeed", leftWheelSpeed)
+            .num("rightWheelRPM", rightWheelRPM)
+            .num("rightWheelLoad", rightWheelLoad)
+            .num("rightWheelPositionMM", rightWheelPositionMM)
+            .num("rightWheelSpeed", rightWheelSpeed)
+            .num("sideBrushMA", sideBrushMA)
+            .num("laserRPM", laserRPM);
 }
 
-std::vector<Field> RobotState::toFields() const {
-    return {
-            {"uiState", uiState, FIELD_STRING},
-            {"robotState", robotState, FIELD_STRING},
-    };
+void RobotState::writeFields(JsonObject& obj) const {
+    obj.str("uiState", uiState).str("robotState", robotState);
 }
 
-std::vector<Field> ErrorData::toFields() const {
-    return {
-            {"hasError", hasError ? "true" : "false", FIELD_BOOL}, {"kind", kind, FIELD_STRING},
-            {"errorCode", String(errorCode), FIELD_INT},           {"errorMessage", errorMessage, FIELD_STRING},
-            {"displayMessage", displayMessage, FIELD_STRING},
-    };
+void ErrorData::writeFields(JsonObject& obj) const {
+    obj.flag("hasError", hasError)
+            .str("kind", kind)
+            .num("errorCode", errorCode)
+            .str("errorMessage", errorMessage)
+            .str("displayMessage", displayMessage);
 }
 
 // -- LDS scan special serializers --------------------------------------------
@@ -303,16 +355,66 @@ String LdsScanData::toJson() const {
 
 // -- Response parsers --------------------------------------------------------
 
+// Parse "Time UTC" value, format: "Sat Apr 11 19:26:13 2026". Leaves out untouched if invalid.
+static void parseVersionTime(const String& val, time_t& out) {
+    // Skip day-of-week prefix (e.g. "Sat ")
+    int space = val.indexOf(' ');
+    if (space <= 0)
+        return;
+    String rest = val.substring(space + 1);
+    static const char *months[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+    // Parse "Apr 11 19:26:13 2026"
+    String monStr = rest.substring(0, 3);
+    int mon = -1;
+    for (int i = 0; i < 12; i++) {
+        if (monStr.equalsIgnoreCase(months[i])) {
+            mon = i;
+            break;
+        }
+    }
+    int day = 0, hour = 0, min = 0, sec = 0, year = 0;
+    if (mon < 0 || sscanf(rest.c_str() + 4, "%d %d:%d:%d %d", &day, &hour, &min, &sec, &year) != 5 || year < 2020)
+        return;
+    // Compute UTC epoch directly (avoids mktime which applies local TZ)
+    static const int cumDays[] = {0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334};
+    int y = year - 1;
+    long days = 365L * (year - 1970) + (y / 4 - y / 100 + y / 400) - (1969 / 4 - 1969 / 100 + 1969 / 400);
+    days += cumDays[mon] + day - 1;
+    if (mon > 1 && (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)))
+        days++; // leap year adjustment
+    out = static_cast<time_t>(days) * 86400 + hour * 3600 + min * 60 + sec;
+}
+
 bool parseVersionData(const String& raw, VersionData& out) {
-    String val;
-    // Try labels in order: "Model" (D3-D7), "Product Model" (older), "ModelID" (XV-series)
-    if (findCsvValue(raw, "Model", val) || findCsvValue(raw, "Product Model", val) ||
-        findCsvValue(raw, "ModelID", val)) {
+    // Model label differs by generation: "Model" (D3-D7), "Product Model" (older), "ModelID" (XV-series)
+    String model, productModel, modelId, timeUtc;
+    const CsvField fields[] = {
+            {"Model", CSV_STR, &model},
+            {"Product Model", CSV_STR, &productModel},
+            {"ModelID", CSV_STR, &modelId},
+            {"Serial Number", CSV_STR, &out.serialNumber},
+            {"Software", CSV_STR, &out.softwareVersion},
+            {"LDS Software", CSV_STR, &out.ldsVersion},
+            {"LDS Serial", CSV_STR, &out.ldsSerial},
+            {"MainBoard Version", CSV_STR, &out.mainBoardVersion},
+            {"SmartBatt Authorization", CSV_INT, &out.smartBatteryAuthorization},
+            {"SmartBatt Data Version", CSV_INT, &out.smartBatteryDataVersion},
+            {"SmartBatt Device Chemistry", CSV_STR, &out.smartBatteryChemistry},
+            {"SmartBatt Device Name", CSV_STR, &out.smartBatteryDeviceName},
+            {"SmartBatt Manufacturer Name", CSV_STR, &out.smartBatteryManufacturerName},
+            {"SmartBatt Mfg Year/Month/Day", CSV_STR, &out.smartBatteryMfgDate},
+            {"SmartBatt Serial Number", CSV_STR, &out.smartBatterySerialNumber},
+            {"SmartBatt Software Version", CSV_STR, &out.smartBatterySoftwareVersion},
+            {"Time UTC", CSV_STR, &timeUtc},
+    };
+    uint32_t found = parseCsvFields(raw, fields);
+
+    if (found & 0x7) {
+        String val = (found & 0x1) ? model : (found & 0x2) ? productModel : modelId;
         // Value may have a trailing part number: "BotVacD7Connected,905-0415"
         // or a leading index: "0,XV11"
         int comma = val.indexOf(',');
         if (comma > 0) {
-            // Check if prefix is numeric (ModelID format: "0,XV11")
             String prefix = val.substring(0, comma);
             bool numericPrefix = true;
             for (unsigned int i = 0; i < prefix.length(); i++) {
@@ -321,241 +423,98 @@ bool parseVersionData(const String& raw, VersionData& out) {
                     break;
                 }
             }
-            if (numericPrefix) {
-                val = val.substring(comma + 1);
-            } else {
-                val = prefix;
-            }
+            val = numericPrefix ? val.substring(comma + 1) : prefix;
             val.trim();
             if (val.endsWith(","))
-                val = val.substring(0, val.length() - 1);
+                val.remove(val.length() - 1);
         }
         out.modelName = val;
     }
-    if (findCsvValue(raw, "Serial Number", val)) {
-        out.serialNumber = val;
-    }
-    if (findCsvValue(raw, "Software", val)) {
-        out.softwareVersion = val;
-        // Replace commas with dots: "6,1,13328" -> "6.1.13328"
-        out.softwareVersion.replace(",", ".");
-    }
-    if (findCsvValue(raw, "LDS Software", val)) {
-        out.ldsVersion = val;
-    }
-    if (findCsvValue(raw, "LDS Serial", val)) {
-        out.ldsSerial = val;
-    }
-    if (findCsvValue(raw, "MainBoard Version", val)) {
-        out.mainBoardVersion = val;
-        out.mainBoardVersion.replace(",", ".");
-    }
-    if (findCsvValue(raw, "SmartBatt Authorization", val))
-        out.smartBatteryAuthorization = val.toInt();
-    if (findCsvValue(raw, "SmartBatt Data Version", val))
-        out.smartBatteryDataVersion = val.toInt();
-    if (findCsvValue(raw, "SmartBatt Device Chemistry", val))
-        out.smartBatteryChemistry = val;
-    if (findCsvValue(raw, "SmartBatt Device Name", val))
-        out.smartBatteryDeviceName = val;
-    if (findCsvValue(raw, "SmartBatt Manufacturer Name", val))
-        out.smartBatteryManufacturerName = val;
-    if (findCsvValue(raw, "SmartBatt Mfg Year/Month/Day", val)) {
-        val.replace(",", "-");
-        out.smartBatteryMfgDate = val;
-    }
-    if (findCsvValue(raw, "SmartBatt Serial Number", val))
-        out.smartBatterySerialNumber = val;
-    if (findCsvValue(raw, "SmartBatt Software Version", val))
-        out.smartBatterySoftwareVersion = val;
-    // Parse "Time UTC" field, format: "Sat Apr 11 19:26:13 2026"
-    if (findCsvValue(raw, "Time UTC", val)) {
-        val.trim();
-        struct tm tm = {};
-        // Skip day-of-week prefix (e.g. "Sat ")
-        int space = val.indexOf(' ');
-        if (space > 0) {
-            String rest = val.substring(space + 1);
-            static const char *months[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
-                                           "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
-            // Parse "Apr 11 19:26:13 2026"
-            String monStr = rest.substring(0, 3);
-            int mon = -1;
-            for (int i = 0; i < 12; i++) {
-                if (monStr.equalsIgnoreCase(months[i])) {
-                    mon = i;
-                    break;
-                }
-            }
-            int day = 0, hour = 0, min = 0, sec = 0, year = 0;
-            if (mon >= 0 && sscanf(rest.c_str() + 4, "%d %d:%d:%d %d", &day, &hour, &min, &sec, &year) == 5 &&
-                year >= 2020) {
-                // Compute UTC epoch directly (avoids mktime which applies local TZ)
-                static const int cumDays[] = {0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334};
-                int y = year - 1;
-                long days = 365L * (year - 1970) + (y / 4 - y / 100 + y / 400) - (1969 / 4 - 1969 / 100 + 1969 / 400);
-                days += cumDays[mon] + day - 1;
-                if (mon > 1 && (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)))
-                    days++; // leap year adjustment
-                out.timeUtc = static_cast<time_t>(days) * 86400 + hour * 3600 + min * 60 + sec;
-            }
-        }
-    }
+    // Commas to dots: "6,1,13328" -> "6.1.13328"
+    out.softwareVersion.replace(",", ".");
+    out.mainBoardVersion.replace(",", ".");
+    out.smartBatteryMfgDate.replace(",", "-");
+    if (!timeUtc.isEmpty())
+        parseVersionTime(timeUtc, out.timeUtc);
     return out.modelName.length() > 0 || out.softwareVersion.length() > 0;
 }
 
-static int parseHexValue(const String& value) {
-    char *end = nullptr;
-    long out = strtol(value.c_str(), &end, 16);
-    if (end == value.c_str())
-        return 0;
-    return static_cast<int>(out);
-}
-
-static String csvLastField(const String& value) {
-    int comma = value.lastIndexOf(',');
-    if (comma < 0)
-        return value;
-    String last = value.substring(comma + 1);
-    last.trim();
-    return last;
-}
-
 bool parseBatteryAnalogData(const String& raw, BatteryAnalogData& out) {
-    String val;
-    bool found = false;
-    if (findCsvValue(raw, "BatteryVoltage", val)) {
-        out.batteryVoltageV = csvLastField(val).toFloat() / 1000.0f;
-        found = true;
-    }
-    if (findCsvValue(raw, "BatteryCurrent", val)) {
-        out.batteryCurrentMA = csvLastField(val).toInt();
-        found = true;
-    }
-    if (findCsvValue(raw, "BatteryTemperature", val)) {
-        out.batteryTemperatureC = csvLastField(val).toFloat() / 1000.0f;
-        found = true;
-    }
-    if (findCsvValue(raw, "ExternalVoltage", val)) {
-        out.externalVoltageV = csvLastField(val).toFloat() / 1000.0f;
-        found = true;
-    }
-    return found;
+    const CsvField fields[] = {
+            {"BatteryVoltage", CSV_LAST_MILLI, &out.batteryVoltageV},
+            {"BatteryCurrent", CSV_LAST_INT, &out.batteryCurrentMA},
+            {"BatteryTemperature", CSV_LAST_MILLI, &out.batteryTemperatureC},
+            {"ExternalVoltage", CSV_LAST_MILLI, &out.externalVoltageV},
+    };
+    return parseCsvFields(raw, fields) != 0;
 }
 
 bool parseBatteryWarrantyData(const String& raw, BatteryWarrantyData& out) {
-    String val;
-    bool found = false;
-    if (findCsvValue(raw, "CumulativeCleaningTimeInSecs", val)) {
-        out.cumulativeCleaningTimeSeconds = parseHexValue(val);
-        found = true;
-    }
-    if (findCsvValue(raw, "CumulativeBatteryCycles", val)) {
-        out.cumulativeBatteryCycles = parseHexValue(val);
-        found = true;
-    }
-    if (findCsvValue(raw, "ValidationCode", val)) {
-        out.validationCode = val;
-        found = true;
-    }
-    return found;
+    const CsvField fields[] = {
+            {"CumulativeCleaningTimeInSecs", CSV_HEX, &out.cumulativeCleaningTimeSeconds},
+            {"CumulativeBatteryCycles", CSV_HEX, &out.cumulativeBatteryCycles},
+            {"ValidationCode", CSV_STR, &out.validationCode},
+    };
+    return parseCsvFields(raw, fields) != 0;
 }
 
 bool parseChargerData(const String& raw, ChargerData& out) {
-    String val;
-    if (findCsvValue(raw, "FuelPercent", val))
-        out.fuelPercent = val.toInt();
-    if (findCsvValue(raw, "BatteryOverTemp", val))
-        out.batteryOverTemp = val.toInt() != 0;
-    if (findCsvValue(raw, "ChargingActive", val))
-        out.chargingActive = val.toInt() != 0;
-    if (findCsvValue(raw, "ChargingEnabled", val))
-        out.chargingEnabled = val.toInt() != 0;
-    if (findCsvValue(raw, "ConfidentOnFuel", val))
-        out.confidOnFuel = val.toInt() != 0;
-    if (findCsvValue(raw, "OnReservedFuel", val))
-        out.onReservedFuel = val.toInt() != 0;
-    if (findCsvValue(raw, "EmptyFuel", val))
-        out.emptyFuel = val.toInt() != 0;
-    if (findCsvValue(raw, "BatteryFailure", val))
-        out.batteryFailure = val.toInt() != 0;
-    if (findCsvValue(raw, "ExtPwrPresent", val))
-        out.extPwrPresent = val.toInt() != 0;
-    if (findCsvValue(raw, "VBattV", val))
-        out.vBattV = val.toFloat();
-    if (findCsvValue(raw, "VExtV", val))
-        out.vExtV = val.toFloat();
-    if (findCsvValue(raw, "Charger_mAH", val))
-        out.chargerMAH = val.toInt();
-    if (findCsvValue(raw, "Discharge_mAH", val))
-        out.dischargeMAH = val.toInt();
+    const CsvField fields[] = {
+            {"FuelPercent", CSV_INT, &out.fuelPercent},
+            {"BatteryOverTemp", CSV_BOOL, &out.batteryOverTemp},
+            {"ChargingActive", CSV_BOOL, &out.chargingActive},
+            {"ChargingEnabled", CSV_BOOL, &out.chargingEnabled},
+            {"ConfidentOnFuel", CSV_BOOL, &out.confidOnFuel},
+            {"OnReservedFuel", CSV_BOOL, &out.onReservedFuel},
+            {"EmptyFuel", CSV_BOOL, &out.emptyFuel},
+            {"BatteryFailure", CSV_BOOL, &out.batteryFailure},
+            {"ExtPwrPresent", CSV_BOOL, &out.extPwrPresent},
+            {"VBattV", CSV_FLOAT, &out.vBattV},
+            {"VExtV", CSV_FLOAT, &out.vExtV},
+            {"Charger_mAH", CSV_INT, &out.chargerMAH},
+            {"Discharge_mAH", CSV_INT, &out.dischargeMAH},
+    };
+    parseCsvFields(raw, fields);
     return out.fuelPercent >= 0;
 }
 
 bool parseDigitalSensorData(const String& raw, DigitalSensorData& out) {
-    String val;
-    bool found = false;
-    if (findCsvValue(raw, "SNSR_DC_JACK_IS_IN", val) || findCsvValue(raw, "SNSR_DC_JACK_CONNECT", val)) {
-        out.dcJackIn = val.toInt() != 0;
-        found = true;
-    }
-    if (findCsvValue(raw, "SNSR_DUSTBIN_IS_IN", val))
-        out.dustbinIn = val.toInt() != 0;
-    if (findCsvValue(raw, "SNSR_LEFT_WHEEL_EXTENDED", val))
-        out.leftWheelExtended = val.toInt() != 0;
-    if (findCsvValue(raw, "SNSR_RIGHT_WHEEL_EXTENDED", val))
-        out.rightWheelExtended = val.toInt() != 0;
-    if (findCsvValue(raw, "LSIDEBIT", val))
-        out.lSideBit = val.toInt() != 0;
-    if (findCsvValue(raw, "LFRONTBIT", val))
-        out.lFrontBit = val.toInt() != 0;
-    if (findCsvValue(raw, "LLDSBIT", val))
-        out.lLdsBit = val.toInt() != 0;
-    if (findCsvValue(raw, "RSIDEBIT", val))
-        out.rSideBit = val.toInt() != 0;
-    if (findCsvValue(raw, "RFRONTBIT", val))
-        out.rFrontBit = val.toInt() != 0;
-    if (findCsvValue(raw, "RLDSBIT", val))
-        out.rLdsBit = val.toInt() != 0;
-    return found;
+    const CsvField fields[] = {
+            // DC jack label differs between firmware versions
+            {"SNSR_DC_JACK_IS_IN", CSV_BOOL, &out.dcJackIn},
+            {"SNSR_DC_JACK_CONNECT", CSV_BOOL, &out.dcJackIn},
+            {"SNSR_DUSTBIN_IS_IN", CSV_BOOL, &out.dustbinIn},
+            {"SNSR_LEFT_WHEEL_EXTENDED", CSV_BOOL, &out.leftWheelExtended},
+            {"SNSR_RIGHT_WHEEL_EXTENDED", CSV_BOOL, &out.rightWheelExtended},
+            {"LSIDEBIT", CSV_BOOL, &out.lSideBit},
+            {"LFRONTBIT", CSV_BOOL, &out.lFrontBit},
+            {"LLDSBIT", CSV_BOOL, &out.lLdsBit},
+            {"RSIDEBIT", CSV_BOOL, &out.rSideBit},
+            {"RFRONTBIT", CSV_BOOL, &out.rFrontBit},
+            {"RLDSBIT", CSV_BOOL, &out.rLdsBit},
+    };
+    return (parseCsvFields(raw, fields) & 0x3) != 0;
 }
 
 bool parseMotorData(const String& raw, MotorData& out) {
-    String val;
-    bool found = false;
-    if (findCsvValue(raw, "Brush_RPM", val)) {
-        out.brushRPM = val.toInt();
-        found = true;
-    }
-    if (findCsvValue(raw, "Brush_mA", val))
-        out.brushMA = val.toInt();
-    if (findCsvValue(raw, "Brush_MaxPWM", val))
-        out.brushMaxPWM = val.toInt();
-    if (findCsvValue(raw, "Vacuum_RPM", val))
-        out.vacuumRPM = val.toInt();
-    if (findCsvValue(raw, "Vacuum_CurrentInMA", val))
-        out.vacuumMA = val.toInt();
-    if (findCsvValue(raw, "LeftWheel_RPM", val))
-        out.leftWheelRPM = val.toInt();
-    if (findCsvValue(raw, "LeftWheel_Load%", val))
-        out.leftWheelLoad = val.toInt();
-    if (findCsvValue(raw, "LeftWheel_PositionInMM", val))
-        out.leftWheelPositionMM = val.toInt();
-    if (findCsvValue(raw, "LeftWheel_Speed", val))
-        out.leftWheelSpeed = val.toInt();
-    if (findCsvValue(raw, "RightWheel_RPM", val))
-        out.rightWheelRPM = val.toInt();
-    if (findCsvValue(raw, "RightWheel_Load%", val))
-        out.rightWheelLoad = val.toInt();
-    if (findCsvValue(raw, "RightWheel_PositionInMM", val))
-        out.rightWheelPositionMM = val.toInt();
-    if (findCsvValue(raw, "RightWheel_Speed", val))
-        out.rightWheelSpeed = val.toInt();
-    if (findCsvValue(raw, "SideBrush_mA", val))
-        out.sideBrushMA = val.toInt();
-    if (findCsvValue(raw, "Laser_RPM", val))
-        out.laserRPM = val.toInt();
-    return found;
+    const CsvField fields[] = {
+            {"Brush_RPM", CSV_INT, &out.brushRPM},
+            {"Brush_mA", CSV_INT, &out.brushMA},
+            {"Brush_MaxPWM", CSV_INT, &out.brushMaxPWM},
+            {"Vacuum_RPM", CSV_INT, &out.vacuumRPM},
+            {"Vacuum_CurrentInMA", CSV_INT, &out.vacuumMA},
+            {"LeftWheel_RPM", CSV_INT, &out.leftWheelRPM},
+            {"LeftWheel_Load%", CSV_INT, &out.leftWheelLoad},
+            {"LeftWheel_PositionInMM", CSV_INT, &out.leftWheelPositionMM},
+            {"LeftWheel_Speed", CSV_INT, &out.leftWheelSpeed},
+            {"RightWheel_RPM", CSV_INT, &out.rightWheelRPM},
+            {"RightWheel_Load%", CSV_INT, &out.rightWheelLoad},
+            {"RightWheel_PositionInMM", CSV_INT, &out.rightWheelPositionMM},
+            {"RightWheel_Speed", CSV_INT, &out.rightWheelSpeed},
+            {"SideBrush_mA", CSV_INT, &out.sideBrushMA},
+            {"Laser_RPM", CSV_INT, &out.laserRPM},
+    };
+    return (parseCsvFields(raw, fields) & 0x1) != 0;
 }
 
 bool RobotState::isIdle() const {
@@ -715,21 +674,19 @@ bool parseLdsScanData(const String& raw, LdsScanData& out) {
 
 // -- User settings -----------------------------------------------------------
 
-std::vector<Field> UserSettingsData::toFields() const {
-    return {
-            {"buttonClick", buttonClick ? "true" : "false", FIELD_BOOL},
-            {"melodies", melodies ? "true" : "false", FIELD_BOOL},
-            {"warnings", warnings ? "true" : "false", FIELD_BOOL},
-            {"ecoMode", ecoMode ? "true" : "false", FIELD_BOOL},
-            {"intenseClean", intenseClean ? "true" : "false", FIELD_BOOL},
-            {"binFullDetect", binFullDetect ? "true" : "false", FIELD_BOOL},
-            {"wallEnable", wallEnable ? "true" : "false", FIELD_BOOL},
-            {"wifi", wifi ? "true" : "false", FIELD_BOOL},
-            {"stealthLed", stealthLed ? "true" : "false", FIELD_BOOL},
-            {"filterChange", String(filterChange), FIELD_INT},
-            {"brushChange", String(brushChange), FIELD_INT},
-            {"dirtBin", String(dirtBin), FIELD_INT},
-    };
+void UserSettingsData::writeFields(JsonObject& obj) const {
+    obj.flag("buttonClick", buttonClick)
+            .flag("melodies", melodies)
+            .flag("warnings", warnings)
+            .flag("ecoMode", ecoMode)
+            .flag("intenseClean", intenseClean)
+            .flag("binFullDetect", binFullDetect)
+            .flag("wallEnable", wallEnable)
+            .flag("wifi", wifi)
+            .flag("stealthLed", stealthLed)
+            .num("filterChange", filterChange)
+            .num("brushChange", brushChange)
+            .num("dirtBin", dirtBin);
 }
 
 bool UserSettingsData::fromFields(const std::vector<Field>& fields) {
@@ -788,65 +745,32 @@ bool UserSettingsData::fromFields(const std::vector<Field>& fields) {
 
 // GetUserSettings response format: "Label, Value\r\n" pairs (note space after comma).
 // Labels use descriptive names with spaces, e.g. "ClickSounds, OFF", "Eco Mode, ON",
-// "Filter Change Time (seconds), 43200". The findCsvValue helper matches the label
-// prefix before the first comma, so we match the exact label strings from the robot.
+// "Filter Change Time (seconds), 43200". Labels are matched exactly as the robot sends them.
 bool parseUserSettingsData(const String& raw, UserSettingsData& out) {
-    String val;
-    bool found = false;
-    if (findCsvValue(raw, "ClickSounds", val)) {
-        out.buttonClick = val.equalsIgnoreCase("ON");
-        found = true;
-    }
-    if (findCsvValue(raw, "Melody Sounds", val)) {
-        out.melodies = val.equalsIgnoreCase("ON");
-        found = true;
-    }
-    if (findCsvValue(raw, "Warning Sounds", val)) {
-        out.warnings = val.equalsIgnoreCase("ON");
-        found = true;
-    }
-    if (findCsvValue(raw, "Eco Mode", val)) {
-        out.ecoMode = val.equalsIgnoreCase("ON");
-        found = true;
-    }
-    if (findCsvValue(raw, "IntenseClean", val)) {
-        out.intenseClean = val.equalsIgnoreCase("ON");
-        found = true;
-    }
-    if (findCsvValue(raw, "Bin Full Detect", val)) {
-        out.binFullDetect = val.equalsIgnoreCase("ON");
-        found = true;
-    }
-    if (findCsvValue(raw, "Wall Enable", val)) {
-        out.wallEnable = val.equalsIgnoreCase("ON");
-        found = true;
-    }
-    if (findCsvValue(raw, "WiFi", val)) {
-        out.wifi = val.equalsIgnoreCase("ON");
-        found = true;
-    }
-    if (findCsvValue(raw, "LED", val)) {
-        // "LED" controls standby indicator lights (StealthLED in Neato app terms).
-        // ON = LEDs visible (not stealth), OFF = LEDs hidden (stealth mode).
-        // We invert: stealthLed=true means LEDs are off.
-        out.stealthLed = val.equalsIgnoreCase("OFF");
-        found = true;
-    }
-    if (findCsvValue(raw, "Filter Change Time (seconds)", val))
-        out.filterChange = val.toInt();
-    if (findCsvValue(raw, "Brush Change Time (seconds)", val))
-        out.brushChange = val.toInt();
-    if (findCsvValue(raw, "Dirt Bin Alert Reminder Interval (minutes)", val))
-        out.dirtBin = val.toInt();
-    return found;
+    const CsvField fields[] = {
+            {"ClickSounds", CSV_ON, &out.buttonClick},
+            {"Melody Sounds", CSV_ON, &out.melodies},
+            {"Warning Sounds", CSV_ON, &out.warnings},
+            {"Eco Mode", CSV_ON, &out.ecoMode},
+            {"IntenseClean", CSV_ON, &out.intenseClean},
+            {"Bin Full Detect", CSV_ON, &out.binFullDetect},
+            {"Wall Enable", CSV_ON, &out.wallEnable},
+            {"WiFi", CSV_ON, &out.wifi},
+            // "LED" controls standby indicator lights (StealthLED in Neato app terms).
+            // ON = LEDs visible, OFF = LEDs hidden: stealthLed=true means LEDs are off.
+            {"LED", CSV_OFF, &out.stealthLed},
+            {"Filter Change Time (seconds)", CSV_INT, &out.filterChange},
+            {"Brush Change Time (seconds)", CSV_INT, &out.brushChange},
+            {"Dirt Bin Alert Reminder Interval (minutes)", CSV_INT, &out.dirtBin},
+    };
+    // Any of the ON/OFF flags marks a valid response
+    return (parseCsvFields(raw, fields) & 0x1FF) != 0;
 }
 
 // -- Robot position ----------------------------------------------------------
 
-std::vector<Field> RobotPosData::toFields() const {
-    return {
-            {"raw", raw, FIELD_STRING},
-    };
+void RobotPosData::writeFields(JsonObject& obj) const {
+    obj.str("raw", raw);
 }
 
 bool parseRobotPosData(const String& raw, RobotPosData& out) {

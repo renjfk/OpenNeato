@@ -62,7 +62,7 @@ struct Settings : public JsonSerializable {
     int autoRestartMinute = 0;
     bool restartBeforeClean = false;
 
-    std::vector<Field> toFields() const override;
+    void writeFields(JsonObject& obj) const override;
     bool fromFields(const std::vector<Field>& fields) override;
 };
 

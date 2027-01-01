@@ -1,16 +1,111 @@
 #include "settings_manager.h"
 
-// Day-name labels for JSON responses (Mon=0 .. Sun=6)
+// Day-name labels for log messages (Mon=0 .. Sun=6)
 static const char *DAY_NAMES[SCHEDULE_DAYS] = {"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"};
 
-// Build NVS key for a per-day, per-slot schedule field.
+// -- Settings table ----------------------------------------------------------
+// Every scalar setting is described once here; load/save, JSON serialization,
+// parsing and validation all iterate this table. Schedule slots are handled
+// separately below because their keys are generated per day/slot.
+
+enum SettingFlag : uint8_t {
+    SF_CLAMP = 1, // Out-of-range value is clamped to [minVal, maxVal]
+    SF_REJECT = 2, // Out-of-range value rejects the whole update
+    SF_IGNORE = 4, // Out-of-range value is silently ignored (keeps current)
+    SF_REBOOT = 8, // Change takes effect after reboot
+};
+
+struct SettingDef {
+    const char *json;
+    const char *nvs;
+    String Settings::*str;
+    int Settings::*num;
+    bool Settings::*flag;
+    int minVal;
+    int maxVal;
+    uint8_t flags;
+};
+
+static constexpr SettingDef strSetting(const char *json, const char *nvs, String Settings::*m, uint8_t flags = 0) {
+    return {json, nvs, m, nullptr, nullptr, 0, 0, flags};
+}
+
+static constexpr SettingDef intSetting(const char *json, const char *nvs, int Settings::*m, int minVal, int maxVal,
+                                       uint8_t flags) {
+    return {json, nvs, nullptr, m, nullptr, minVal, maxVal, flags};
+}
+
+static constexpr SettingDef boolSetting(const char *json, const char *nvs, bool Settings::*m) {
+    return {json, nvs, nullptr, nullptr, m, 0, 0, 0};
+}
+
+static constexpr SettingDef SETTINGS[] = {
+        strSetting("hostname", NVS_KEY_HOSTNAME, &Settings::hostname, SF_REBOOT),
+        strSetting("tz", NVS_KEY_TIMEZONE, &Settings::tz),
+        intSetting("logLevel", NVS_KEY_LOG_LEVEL, &Settings::logLevel, LOG_LEVEL_OFF, LOG_LEVEL_DEBUG, SF_CLAMP),
+        // 8 (2 dBm) .. 84 (21 dBm)
+        intSetting("wifiTxPower", NVS_KEY_WIFI_TX_POWER, &Settings::wifiTxPower, 8, 84, SF_CLAMP),
+        // Hardware UART can't be reconfigured at runtime
+        intSetting("uartTxPin", NVS_KEY_UART_TX_PIN, &Settings::uartTxPin, 0, MAX_GPIO_PIN, SF_IGNORE | SF_REBOOT),
+        intSetting("uartRxPin", NVS_KEY_UART_RX_PIN, &Settings::uartRxPin, 0, MAX_GPIO_PIN, SF_IGNORE | SF_REBOOT),
+        strSetting("navMode", NVS_KEY_NAV_MODE, &Settings::navMode),
+        // Manual clean motor settings — clamped to safe hardware ranges
+        intSetting("stallThreshold", NVS_KEY_MC_STALL_THR, &Settings::stallThreshold, 30, 80, SF_CLAMP),
+        intSetting("brushRpm", NVS_KEY_MC_BRUSH_RPM, &Settings::brushRpm, 500, 1600, SF_CLAMP),
+        intSetting("vacuumSpeed", NVS_KEY_MC_VACUUM_PCT, &Settings::vacuumSpeed, 40, 100, SF_CLAMP),
+        intSetting("sideBrushPower", NVS_KEY_MC_SBRUSH_MW, &Settings::sideBrushPower, 500, 1500, SF_CLAMP),
+        boolSetting("apFallbackOnDisconnect", NVS_KEY_AP_FALLBACK, &Settings::apFallbackOnDisconnect),
+        boolSetting("syslogEnabled", NVS_KEY_SYSLOG_ENABLED, &Settings::syslogEnabled),
+        strSetting("syslogIp", NVS_KEY_SYSLOG_IP, &Settings::syslogIp),
+        strSetting("ntfyTopic", NVS_KEY_NTFY_TOPIC, &Settings::ntfyTopic),
+        boolSetting("ntfyEnabled", NVS_KEY_NTFY_ENABLED, &Settings::ntfyEnabled),
+        boolSetting("ntfyOnDone", NVS_KEY_NTFY_ON_DONE, &Settings::ntfyOnDone),
+        boolSetting("ntfyOnError", NVS_KEY_NTFY_ON_ERR, &Settings::ntfyOnError),
+        boolSetting("ntfyOnAlert", NVS_KEY_NTFY_ON_ALERT, &Settings::ntfyOnAlert),
+        boolSetting("ntfyOnDocking", NVS_KEY_NTFY_ON_DOCK, &Settings::ntfyOnDocking),
+        boolSetting("scheduleEnabled", NVS_KEY_SCHED_ENABLED, &Settings::scheduleEnabled),
+        boolSetting("autoRestartEnabled", NVS_KEY_AUTO_RESTART_ENABLED, &Settings::autoRestartEnabled),
+        intSetting("autoRestartHour", NVS_KEY_AUTO_RESTART_HOUR, &Settings::autoRestartHour, 0, 23, SF_REJECT),
+        intSetting("autoRestartMinute", NVS_KEY_AUTO_RESTART_MIN, &Settings::autoRestartMinute, 0, 59, SF_REJECT),
+        boolSetting("restartBeforeClean", NVS_KEY_RESTART_BEFORE_CLEAN, &Settings::restartBeforeClean),
+};
+
+// -- Schedule slot keys ------------------------------------------------------
+
+// NVS key for a per-day, per-slot schedule field.
 // Slot 0 (legacy): "s0h", "s0m", "s0on" (backwards compatible with single-slot firmware)
 // Slot 1: "s0h1", "s0m1", "s0on1"
-static String schedKey(int day, int slot, const char *suffix) {
+static String schedNvsKey(int day, int slot, const char *suffix) {
     String key = "s" + String(day) + suffix;
     if (slot > 0)
         key += String(slot);
     return key;
+}
+
+// JSON key for a per-day, per-slot schedule field.
+// Slot 0: "sched0Hour", "sched0Min", "sched0On" (backwards compatible)
+// Slot 1: "sched0Slot1Hour", "sched0Slot1Min", "sched0Slot1On"
+static String schedJsonKey(int day, int slot, const char *suffix) {
+    String key = "sched" + String(day);
+    if (slot > 0)
+        key += "Slot" + String(slot);
+    key += suffix;
+    return key;
+}
+
+static bool isValidHostname(const String& h) {
+    if (h.length() == 0 || h.length() > 32)
+        return false;
+    for (unsigned int i = 0; i < h.length(); i++) {
+        char c = h.charAt(i);
+        if (!isalnum(c) && c != '-')
+            return false;
+    }
+    return true;
+}
+
+static bool isValidNavMode(const String& mode) {
+    return mode == "Normal" || mode == "Gentle" || mode == "Deep" || mode == "Quick";
 }
 
 SettingsManager::SettingsManager(Preferences& prefs) : prefs(prefs) {}
@@ -39,85 +134,42 @@ void SettingsManager::begin() {
 // -- Persistence -------------------------------------------------------------
 
 void SettingsManager::load() {
-    current.hostname = prefs.getString(NVS_KEY_HOSTNAME, DEFAULT_HOSTNAME);
-    current.tz = prefs.getString(NVS_KEY_TIMEZONE, NTP_DEFAULT_TZ);
-
-    // TODO: Remove this migration block after v0.5 — all devices will have migrated by then.
-    // Migrate legacy "debug" bool to "log_level" int on first boot after upgrade.
-    // Old firmware stored debug=true/false; new firmware uses logLevel 0/1/2.
-    if (prefs.isKey(NVS_KEY_DEBUG)) {
-        bool oldDebug = prefs.getBool(NVS_KEY_DEBUG, false);
-        current.logLevel = oldDebug ? LOG_LEVEL_DEBUG : LOG_LEVEL_OFF;
-        prefs.remove(NVS_KEY_DEBUG);
-        prefs.putInt(NVS_KEY_LOG_LEVEL, current.logLevel);
-        LOG("SETTINGS", "Migrated debug=%s -> logLevel=%s", oldDebug ? "true" : "false", logLevelStr(current.logLevel));
-    } else {
-        current.logLevel = prefs.getInt(NVS_KEY_LOG_LEVEL, LOG_LEVEL_OFF);
+    // Struct member defaults double as NVS defaults
+    for (const SettingDef& def: SETTINGS) {
+        if (def.str)
+            current.*def.str = prefs.getString(def.nvs, current.*def.str);
+        else if (def.num)
+            current.*def.num = prefs.getInt(def.nvs, current.*def.num);
+        else
+            current.*def.flag = prefs.getBool(def.nvs, current.*def.flag);
     }
     if (current.logLevel > LOG_LEVEL_OFF)
         logLevelEnabledAt = millis(); // Start auto-expire timer for persisted log level
-    current.wifiTxPower = prefs.getInt(NVS_KEY_WIFI_TX_POWER, WIFI_DEFAULT_TX_POWER);
-    current.uartTxPin = prefs.getInt(NVS_KEY_UART_TX_PIN, NEATO_DEFAULT_TX_PIN);
-    current.uartRxPin = prefs.getInt(NVS_KEY_UART_RX_PIN, NEATO_DEFAULT_RX_PIN);
-    current.navMode = prefs.getString(NVS_KEY_NAV_MODE, "Normal");
-    current.stallThreshold = prefs.getInt(NVS_KEY_MC_STALL_THR, MANUAL_STALL_LOAD_PCT);
-    current.brushRpm = prefs.getInt(NVS_KEY_MC_BRUSH_RPM, MANUAL_BRUSH_RPM);
-    current.vacuumSpeed = prefs.getInt(NVS_KEY_MC_VACUUM_PCT, MANUAL_VACUUM_SPEED_PCT);
-    current.sideBrushPower = prefs.getInt(NVS_KEY_MC_SBRUSH_MW, MANUAL_SIDE_BRUSH_POWER_MW);
-    current.apFallbackOnDisconnect = prefs.getBool(NVS_KEY_AP_FALLBACK, true);
-    current.syslogEnabled = prefs.getBool(NVS_KEY_SYSLOG_ENABLED, false);
-    current.syslogIp = prefs.getString(NVS_KEY_SYSLOG_IP, "");
-    current.ntfyTopic = prefs.getString(NVS_KEY_NTFY_TOPIC, "");
-    current.ntfyEnabled = prefs.getBool(NVS_KEY_NTFY_ENABLED, false);
-    current.ntfyOnDone = prefs.getBool(NVS_KEY_NTFY_ON_DONE, true);
-    current.ntfyOnError = prefs.getBool(NVS_KEY_NTFY_ON_ERR, true);
-    current.ntfyOnAlert = prefs.getBool(NVS_KEY_NTFY_ON_ALERT, true);
-    current.ntfyOnDocking = prefs.getBool(NVS_KEY_NTFY_ON_DOCK, true);
-    current.scheduleEnabled = prefs.getBool(NVS_KEY_SCHED_ENABLED, false);
-    current.autoRestartEnabled = prefs.getBool(NVS_KEY_AUTO_RESTART_ENABLED, false);
-    current.autoRestartHour = prefs.getInt(NVS_KEY_AUTO_RESTART_HOUR, 3);
-    current.autoRestartMinute = prefs.getInt(NVS_KEY_AUTO_RESTART_MIN, 0);
-    current.restartBeforeClean = prefs.getBool(NVS_KEY_RESTART_BEFORE_CLEAN, false);
     for (int d = 0; d < SCHEDULE_DAYS; d++) {
         for (int s = 0; s < SCHEDULE_SLOTS_PER_DAY; s++) {
-            current.sched[d].slots[s].hour = prefs.getInt(schedKey(d, s, "h").c_str(), 0);
-            current.sched[d].slots[s].minute = prefs.getInt(schedKey(d, s, "m").c_str(), 0);
-            current.sched[d].slots[s].on = prefs.getBool(schedKey(d, s, "on").c_str(), false);
+            SchedSlot& slot = current.sched[d].slots[s];
+            slot.hour = prefs.getInt(schedNvsKey(d, s, "h").c_str(), 0);
+            slot.minute = prefs.getInt(schedNvsKey(d, s, "m").c_str(), 0);
+            slot.on = prefs.getBool(schedNvsKey(d, s, "on").c_str(), false);
         }
     }
 }
 
 void SettingsManager::save() {
-    prefs.putString(NVS_KEY_HOSTNAME, current.hostname);
-    prefs.putString(NVS_KEY_TIMEZONE, current.tz);
-    prefs.putInt(NVS_KEY_LOG_LEVEL, current.logLevel);
-    prefs.putInt(NVS_KEY_WIFI_TX_POWER, current.wifiTxPower);
-    prefs.putInt(NVS_KEY_UART_TX_PIN, current.uartTxPin);
-    prefs.putInt(NVS_KEY_UART_RX_PIN, current.uartRxPin);
-    prefs.putString(NVS_KEY_NAV_MODE, current.navMode);
-    prefs.putInt(NVS_KEY_MC_STALL_THR, current.stallThreshold);
-    prefs.putInt(NVS_KEY_MC_BRUSH_RPM, current.brushRpm);
-    prefs.putInt(NVS_KEY_MC_VACUUM_PCT, current.vacuumSpeed);
-    prefs.putInt(NVS_KEY_MC_SBRUSH_MW, current.sideBrushPower);
-    prefs.putBool(NVS_KEY_AP_FALLBACK, current.apFallbackOnDisconnect);
-    prefs.putBool(NVS_KEY_SYSLOG_ENABLED, current.syslogEnabled);
-    prefs.putString(NVS_KEY_SYSLOG_IP, current.syslogIp);
-    prefs.putString(NVS_KEY_NTFY_TOPIC, current.ntfyTopic);
-    prefs.putBool(NVS_KEY_NTFY_ENABLED, current.ntfyEnabled);
-    prefs.putBool(NVS_KEY_NTFY_ON_DONE, current.ntfyOnDone);
-    prefs.putBool(NVS_KEY_NTFY_ON_ERR, current.ntfyOnError);
-    prefs.putBool(NVS_KEY_NTFY_ON_ALERT, current.ntfyOnAlert);
-    prefs.putBool(NVS_KEY_NTFY_ON_DOCK, current.ntfyOnDocking);
-    prefs.putBool(NVS_KEY_SCHED_ENABLED, current.scheduleEnabled);
-    prefs.putBool(NVS_KEY_AUTO_RESTART_ENABLED, current.autoRestartEnabled);
-    prefs.putInt(NVS_KEY_AUTO_RESTART_HOUR, current.autoRestartHour);
-    prefs.putInt(NVS_KEY_AUTO_RESTART_MIN, current.autoRestartMinute);
-    prefs.putBool(NVS_KEY_RESTART_BEFORE_CLEAN, current.restartBeforeClean);
+    for (const SettingDef& def: SETTINGS) {
+        if (def.str)
+            prefs.putString(def.nvs, current.*def.str);
+        else if (def.num)
+            prefs.putInt(def.nvs, current.*def.num);
+        else
+            prefs.putBool(def.nvs, current.*def.flag);
+    }
     for (int d = 0; d < SCHEDULE_DAYS; d++) {
         for (int s = 0; s < SCHEDULE_SLOTS_PER_DAY; s++) {
-            prefs.putInt(schedKey(d, s, "h").c_str(), current.sched[d].slots[s].hour);
-            prefs.putInt(schedKey(d, s, "m").c_str(), current.sched[d].slots[s].minute);
-            prefs.putBool(schedKey(d, s, "on").c_str(), current.sched[d].slots[s].on);
+            const SchedSlot& slot = current.sched[d].slots[s];
+            prefs.putInt(schedNvsKey(d, s, "h").c_str(), slot.hour);
+            prefs.putInt(schedNvsKey(d, s, "m").c_str(), slot.minute);
+            prefs.putBool(schedNvsKey(d, s, "on").c_str(), slot.on);
         }
     }
 }
@@ -146,397 +198,148 @@ const Settings& SettingsManager::get() {
 // -- Partial update ----------------------------------------------------------
 
 ApplyResult SettingsManager::apply(const String& json) {
-    Settings incoming = current; // start from current values
-    if (!incoming.fromJson(json))
+    Settings next = current; // start from current values
+    if (!next.fromJson(json))
         return APPLY_INVALID;
+
+    // Field-specific validation that the table can't express
+    if (next.hostname != current.hostname && !isValidHostname(next.hostname))
+        return APPLY_INVALID;
+    if (!isValidNavMode(next.navMode))
+        next.navMode = current.navMode; // Silently ignore unknown modes
+    bool pinsChanged = next.uartTxPin != current.uartTxPin || next.uartRxPin != current.uartRxPin;
+    if (pinsChanged && next.uartTxPin == next.uartRxPin) {
+        LOG("SETTINGS", "Rejected: TX and RX cannot be the same pin (GPIO%d)", next.uartTxPin);
+        return APPLY_INVALID;
+    }
 
     bool changed = false;
     bool needReboot = false;
-
-    if (incoming.hostname != current.hostname) {
-        // Validate: non-empty, max 32 chars, alphanumeric + hyphens only
-        String h = incoming.hostname;
-        bool valid = h.length() > 0 && h.length() <= 32;
-        for (unsigned int i = 0; valid && i < h.length(); i++) {
-            char c = h.charAt(i);
-            if (!isalnum(c) && c != '-')
-                valid = false;
+    for (const SettingDef& def: SETTINGS) {
+        if (def.str) {
+            if (next.*def.str == current.*def.str)
+                continue;
+            LOG("SETTINGS", "%s -> %s", def.json, (next.*def.str).c_str());
+        } else if (def.num) {
+            int& value = next.*def.num;
+            if (value == current.*def.num)
+                continue;
+            if (value < def.minVal || value > def.maxVal) {
+                if (def.flags & SF_REJECT)
+                    return APPLY_INVALID;
+                if (def.flags & SF_IGNORE) {
+                    value = current.*def.num;
+                    continue;
+                }
+                value = constrain(value, def.minVal, def.maxVal);
+            }
+            LOG("SETTINGS", "%s -> %d", def.json, value);
+        } else {
+            if (next.*def.flag == current.*def.flag)
+                continue;
+            LOG("SETTINGS", "%s -> %s", def.json, next.*def.flag ? "on" : "off");
         }
-        if (!valid)
-            return APPLY_INVALID;
-        current.hostname = h;
         changed = true;
-        needReboot = true;
-        LOG("SETTINGS", "Hostname -> %s (reboot required)", current.hostname.c_str());
-    }
-
-    if (incoming.tz != current.tz) {
-        current.tz = incoming.tz;
-        changed = true;
-        if (tzChangeCb)
-            tzChangeCb(current.tz);
-        LOG("SETTINGS", "Timezone -> %s", current.tz.c_str());
-    }
-
-    if (incoming.logLevel != current.logLevel) {
-        int clamped = constrain(incoming.logLevel, LOG_LEVEL_OFF, LOG_LEVEL_DEBUG);
-        current.logLevel = clamped;
-        changed = true;
-        logLevelEnabledAt = (current.logLevel > LOG_LEVEL_OFF) ? millis() : 0;
-        unsigned long timeout = (current.logLevel >= LOG_LEVEL_DEBUG)  ? LOG_LEVEL_AUTO_OFF_DEBUG_MS
-                                : (current.logLevel == LOG_LEVEL_INFO) ? LOG_LEVEL_AUTO_OFF_INFO_MS
-                                                                       : 0;
-        LOG("SETTINGS", "Log level -> %s%s", logLevelStr(current.logLevel),
-            timeout > 0 ? String(" (auto-off in " + String(timeout / 60000) + " min)").c_str() : "");
-    }
-
-    if (incoming.wifiTxPower != current.wifiTxPower) {
-        // Clamp to valid range: 8 (2 dBm) .. 84 (21 dBm)
-        int clamped = incoming.wifiTxPower;
-        if (clamped < 8)
-            clamped = 8;
-        if (clamped > 84)
-            clamped = 84;
-        current.wifiTxPower = clamped;
-        changed = true;
-        if (txPowerChangeCb)
-            txPowerChangeCb(current.wifiTxPower);
-        LOG("SETTINGS", "WiFi TX power -> %d (%.1f dBm)", current.wifiTxPower, current.wifiTxPower * 0.25f);
-    }
-
-    // UART pin changes require reboot — hardware UART can't be reconfigured at runtime
-    int newTx = incoming.uartTxPin != current.uartTxPin ? incoming.uartTxPin : current.uartTxPin;
-    int newRx = incoming.uartRxPin != current.uartRxPin ? incoming.uartRxPin : current.uartRxPin;
-
-    // Reject if TX and RX would be the same pin
-    if (newTx == newRx && (incoming.uartTxPin != current.uartTxPin || incoming.uartRxPin != current.uartRxPin)) {
-        LOG("SETTINGS", "Rejected: TX and RX cannot be the same pin (GPIO%d)", newTx);
-        return APPLY_INVALID;
-    }
-
-    if (incoming.uartTxPin != current.uartTxPin && incoming.uartTxPin >= 0 && incoming.uartTxPin <= MAX_GPIO_PIN) {
-        current.uartTxPin = incoming.uartTxPin;
-        changed = true;
-        needReboot = true;
-        LOG("SETTINGS", "UART TX pin -> GPIO%d (reboot required)", current.uartTxPin);
-    }
-    if (incoming.uartRxPin != current.uartRxPin && incoming.uartRxPin >= 0 && incoming.uartRxPin <= MAX_GPIO_PIN) {
-        current.uartRxPin = incoming.uartRxPin;
-        changed = true;
-        needReboot = true;
-        LOG("SETTINGS", "UART RX pin -> GPIO%d (reboot required)", current.uartRxPin);
-    }
-
-    // Cleaning — navigation mode (sent to robot before each house clean)
-    if (incoming.navMode != current.navMode) {
-        // Validate against known modes
-        if (incoming.navMode == "Normal" || incoming.navMode == "Gentle" || incoming.navMode == "Deep" ||
-            incoming.navMode == "Quick") {
-            current.navMode = incoming.navMode;
-            changed = true;
-            LOG("SETTINGS", "Nav mode -> %s", current.navMode.c_str());
-        }
-        // Silently ignore invalid values (keep current)
-    }
-
-    // Manual clean motor settings — clamp to safe hardware ranges
-    if (incoming.stallThreshold != current.stallThreshold) {
-        current.stallThreshold = constrain(incoming.stallThreshold, 30, 80);
-        changed = true;
-        LOG("SETTINGS", "Stall threshold -> %d%%", current.stallThreshold);
-    }
-    if (incoming.brushRpm != current.brushRpm) {
-        current.brushRpm = constrain(incoming.brushRpm, 500, 1600);
-        changed = true;
-        LOG("SETTINGS", "Brush RPM -> %d", current.brushRpm);
-    }
-    if (incoming.vacuumSpeed != current.vacuumSpeed) {
-        current.vacuumSpeed = constrain(incoming.vacuumSpeed, 40, 100);
-        changed = true;
-        LOG("SETTINGS", "Vacuum speed -> %d%%", current.vacuumSpeed);
-    }
-    if (incoming.sideBrushPower != current.sideBrushPower) {
-        current.sideBrushPower = constrain(incoming.sideBrushPower, 500, 1500);
-        changed = true;
-        LOG("SETTINGS", "Side brush power -> %d mW", current.sideBrushPower);
-    }
-
-    if (incoming.apFallbackOnDisconnect != current.apFallbackOnDisconnect) {
-        current.apFallbackOnDisconnect = incoming.apFallbackOnDisconnect;
-        changed = true;
-        if (apFallbackChangeCb)
-            apFallbackChangeCb(current.apFallbackOnDisconnect);
-        LOG("SETTINGS", "AP fallback -> %s", current.apFallbackOnDisconnect ? "on" : "off");
-    }
-
-    if (incoming.syslogEnabled != current.syslogEnabled) {
-        current.syslogEnabled = incoming.syslogEnabled;
-        changed = true;
-        LOG("SETTINGS", "Syslog -> %s", current.syslogEnabled ? "on" : "off");
-    }
-    if (incoming.syslogIp != current.syslogIp) {
-        current.syslogIp = incoming.syslogIp;
-        changed = true;
-        LOG("SETTINGS", "Syslog host -> %s", current.syslogIp.isEmpty() ? "(empty)" : current.syslogIp.c_str());
-    }
-
-    if (incoming.ntfyTopic != current.ntfyTopic) {
-        current.ntfyTopic = incoming.ntfyTopic;
-        changed = true;
-        LOG("SETTINGS", "ntfy topic -> %s", current.ntfyTopic.isEmpty() ? "(disabled)" : current.ntfyTopic.c_str());
-    }
-
-    if (incoming.ntfyEnabled != current.ntfyEnabled) {
-        current.ntfyEnabled = incoming.ntfyEnabled;
-        changed = true;
-        LOG("SETTINGS", "ntfy enabled -> %s", current.ntfyEnabled ? "on" : "off");
-    }
-    if (incoming.ntfyOnDone != current.ntfyOnDone) {
-        current.ntfyOnDone = incoming.ntfyOnDone;
-        changed = true;
-        LOG("SETTINGS", "ntfy on done -> %s", current.ntfyOnDone ? "on" : "off");
-    }
-    if (incoming.ntfyOnError != current.ntfyOnError) {
-        current.ntfyOnError = incoming.ntfyOnError;
-        changed = true;
-        LOG("SETTINGS", "ntfy on error -> %s", current.ntfyOnError ? "on" : "off");
-    }
-    if (incoming.ntfyOnAlert != current.ntfyOnAlert) {
-        current.ntfyOnAlert = incoming.ntfyOnAlert;
-        changed = true;
-        LOG("SETTINGS", "ntfy on alert -> %s", current.ntfyOnAlert ? "on" : "off");
-    }
-    if (incoming.ntfyOnDocking != current.ntfyOnDocking) {
-        current.ntfyOnDocking = incoming.ntfyOnDocking;
-        changed = true;
-        LOG("SETTINGS", "ntfy on docking -> %s", current.ntfyOnDocking ? "on" : "off");
-    }
-
-    if (incoming.scheduleEnabled != current.scheduleEnabled) {
-        current.scheduleEnabled = incoming.scheduleEnabled;
-        changed = true;
-        LOG("SETTINGS", "Schedule -> %s", current.scheduleEnabled ? "on" : "off");
-    }
-
-    if (incoming.autoRestartEnabled != current.autoRestartEnabled) {
-        current.autoRestartEnabled = incoming.autoRestartEnabled;
-        changed = true;
-        LOG("SETTINGS", "Maintenance restart -> %s", current.autoRestartEnabled ? "on" : "off");
-    }
-    if (incoming.autoRestartHour != current.autoRestartHour ||
-        incoming.autoRestartMinute != current.autoRestartMinute) {
-        if (incoming.autoRestartHour < 0 || incoming.autoRestartHour > 23 || incoming.autoRestartMinute < 0 ||
-            incoming.autoRestartMinute > 59) {
-            return APPLY_INVALID;
-        }
-        current.autoRestartHour = incoming.autoRestartHour;
-        current.autoRestartMinute = incoming.autoRestartMinute;
-        changed = true;
-        LOG("SETTINGS", "Maintenance restart time -> %02d:%02d", current.autoRestartHour, current.autoRestartMinute);
-    }
-    if (incoming.restartBeforeClean != current.restartBeforeClean) {
-        current.restartBeforeClean = incoming.restartBeforeClean;
-        changed = true;
-        LOG("SETTINGS", "Restart before clean -> %s", current.restartBeforeClean ? "on" : "off");
+        if (def.flags & SF_REBOOT)
+            needReboot = true;
     }
 
     for (int d = 0; d < SCHEDULE_DAYS; d++) { // NOLINT(modernize-loop-convert) index needed for DAY_NAMES[d]
         for (int s = 0; s < SCHEDULE_SLOTS_PER_DAY; s++) {
-            SchedSlot& cur = current.sched[d].slots[s];
-            const SchedSlot& inc = incoming.sched[d].slots[s];
-            if (inc.hour != cur.hour || inc.minute != cur.minute || inc.on != cur.on) {
-                // Validate hour/minute ranges
-                if (inc.hour < 0 || inc.hour > 23 || inc.minute < 0 || inc.minute > 59)
-                    return APPLY_INVALID;
-                cur.hour = inc.hour;
-                cur.minute = inc.minute;
-                cur.on = inc.on;
-                changed = true;
-                LOG("SETTINGS", "Sched %s slot %d -> %02d:%02d %s", DAY_NAMES[d], s, cur.hour, cur.minute,
-                    cur.on ? "on" : "off");
-            }
+            const SchedSlot& cur = current.sched[d].slots[s];
+            const SchedSlot& slot = next.sched[d].slots[s];
+            if (slot.hour == cur.hour && slot.minute == cur.minute && slot.on == cur.on)
+                continue;
+            if (slot.hour < 0 || slot.hour > 23 || slot.minute < 0 || slot.minute > 59)
+                return APPLY_INVALID;
+            changed = true;
+            LOG("SETTINGS", "Sched %s slot %d -> %02d:%02d %s", DAY_NAMES[d], s, slot.hour, slot.minute,
+                slot.on ? "on" : "off");
         }
     }
 
-    if (changed)
-        save();
+    if (!changed)
+        return APPLY_UNCHANGED;
+
+    Settings prev = current;
+    current = next;
+    if (current.logLevel != prev.logLevel)
+        logLevelEnabledAt = (current.logLevel > LOG_LEVEL_OFF) ? millis() : 0;
+    if (current.tz != prev.tz && tzChangeCb)
+        tzChangeCb(current.tz);
+    if (current.wifiTxPower != prev.wifiTxPower && txPowerChangeCb)
+        txPowerChangeCb(current.wifiTxPower);
+    if (current.apFallbackOnDisconnect != prev.apFallbackOnDisconnect && apFallbackChangeCb)
+        apFallbackChangeCb(current.apFallbackOnDisconnect);
+    save();
 
     // Trigger reboot after save so the new pin config takes effect on next boot
     if (needReboot && rebootCb)
         rebootCb();
 
-    return changed ? APPLY_CHANGED : APPLY_UNCHANGED;
+    return APPLY_CHANGED;
 }
 
 // -- JSON serialization / deserialization ------------------------------------
 
-std::vector<Field> Settings::toFields() const {
-    std::vector<Field> f = {
-            {"hostname", hostname, FIELD_STRING},
-            {"tz", tz, FIELD_STRING},
-            {"logLevel", String(logLevel), FIELD_INT},
-            {"wifiTxPower", String(wifiTxPower), FIELD_INT},
-            {"uartTxPin", String(uartTxPin), FIELD_INT},
-            {"uartRxPin", String(uartRxPin), FIELD_INT},
-            {"maxGpioPin", String(MAX_GPIO_PIN), FIELD_INT},
-            {"navMode", navMode, FIELD_STRING},
-            {"stallThreshold", String(stallThreshold), FIELD_INT},
-            {"brushRpm", String(brushRpm), FIELD_INT},
-            {"vacuumSpeed", String(vacuumSpeed), FIELD_INT},
-            {"sideBrushPower", String(sideBrushPower), FIELD_INT},
-            {"apFallbackOnDisconnect", apFallbackOnDisconnect ? "true" : "false", FIELD_BOOL},
-            {"syslogEnabled", syslogEnabled ? "true" : "false", FIELD_BOOL},
-            {"syslogIp", syslogIp, FIELD_STRING},
-            {"ntfyTopic", ntfyTopic, FIELD_STRING},
-            {"ntfyEnabled", ntfyEnabled ? "true" : "false", FIELD_BOOL},
-            {"ntfyOnDone", ntfyOnDone ? "true" : "false", FIELD_BOOL},
-            {"ntfyOnError", ntfyOnError ? "true" : "false", FIELD_BOOL},
-            {"ntfyOnAlert", ntfyOnAlert ? "true" : "false", FIELD_BOOL},
-            {"ntfyOnDocking", ntfyOnDocking ? "true" : "false", FIELD_BOOL},
-            {"scheduleEnabled", scheduleEnabled ? "true" : "false", FIELD_BOOL},
-            {"autoRestartEnabled", autoRestartEnabled ? "true" : "false", FIELD_BOOL},
-            {"autoRestartHour", String(autoRestartHour), FIELD_INT},
-            {"autoRestartMinute", String(autoRestartMinute), FIELD_INT},
-            {"restartBeforeClean", restartBeforeClean ? "true" : "false", FIELD_BOOL},
-    };
-    for (int d = 0; d < SCHEDULE_DAYS; d++) {
+void Settings::writeFields(JsonObject& obj) const {
+    for (const SettingDef& def: SETTINGS) {
+        if (def.str)
+            obj.str(def.json, this->*def.str);
+        else if (def.num)
+            obj.num(def.json, this->*def.num);
+        else
+            obj.flag(def.json, this->*def.flag);
+    }
+    obj.num("maxGpioPin", MAX_GPIO_PIN);
+    for (int d = 0; d < SCHEDULE_DAYS; d++) { // NOLINT(modernize-loop-convert) index needed for key names
         for (int s = 0; s < SCHEDULE_SLOTS_PER_DAY; s++) {
-            // Slot 0: "sched0Hour", "sched0Min", "sched0On" (backwards compatible)
-            // Slot 1: "sched0Slot1Hour", "sched0Slot1Min", "sched0Slot1On"
-            String prefix = "sched" + String(d);
-            if (s > 0)
-                prefix += "Slot" + String(s);
-            f.push_back({prefix + "Hour", String(sched[d].slots[s].hour), FIELD_INT});
-            f.push_back({prefix + "Min", String(sched[d].slots[s].minute), FIELD_INT});
-            f.push_back({prefix + "On", sched[d].slots[s].on ? "true" : "false", FIELD_BOOL});
+            const SchedSlot& slot = sched[d].slots[s];
+            obj.num(schedJsonKey(d, s, "Hour").c_str(), slot.hour)
+                    .num(schedJsonKey(d, s, "Min").c_str(), slot.minute)
+                    .flag(schedJsonKey(d, s, "On").c_str(), slot.on);
         }
     }
-    return f;
+}
+
+static bool readInt(const std::vector<Field>& fields, const char *key, int& out) {
+    const Field *f = findField(fields, key);
+    if (!f || f->type != FIELD_INT)
+        return false;
+    out = f->value.toInt();
+    return true;
+}
+
+static bool readBool(const std::vector<Field>& fields, const char *key, bool& out) {
+    const Field *f = findField(fields, key);
+    if (!f || f->type != FIELD_BOOL)
+        return false;
+    out = f->value == "true";
+    return true;
 }
 
 bool Settings::fromFields(const std::vector<Field>& fields) {
     bool applied = false;
-    const Field *f;
-
-    if ((f = findField(fields, "hostname")) && f->type == FIELD_STRING) {
-        hostname = f->value;
-        applied = true;
-    }
-    if ((f = findField(fields, "tz")) && f->type == FIELD_STRING) {
-        tz = f->value;
-        applied = true;
-    }
-    if ((f = findField(fields, "logLevel")) && f->type == FIELD_INT) {
-        logLevel = f->value.toInt();
-        applied = true;
-    }
-    if ((f = findField(fields, "wifiTxPower")) && f->type == FIELD_INT) {
-        wifiTxPower = f->value.toInt();
-        applied = true;
-    }
-    if ((f = findField(fields, "uartTxPin")) && f->type == FIELD_INT) {
-        uartTxPin = f->value.toInt();
-        applied = true;
-    }
-    if ((f = findField(fields, "uartRxPin")) && f->type == FIELD_INT) {
-        uartRxPin = f->value.toInt();
-        applied = true;
-    }
-    if ((f = findField(fields, "navMode")) && f->type == FIELD_STRING) {
-        navMode = f->value;
-        applied = true;
-    }
-    if ((f = findField(fields, "stallThreshold")) && f->type == FIELD_INT) {
-        stallThreshold = f->value.toInt();
-        applied = true;
-    }
-    if ((f = findField(fields, "brushRpm")) && f->type == FIELD_INT) {
-        brushRpm = f->value.toInt();
-        applied = true;
-    }
-    if ((f = findField(fields, "vacuumSpeed")) && f->type == FIELD_INT) {
-        vacuumSpeed = f->value.toInt();
-        applied = true;
-    }
-    if ((f = findField(fields, "sideBrushPower")) && f->type == FIELD_INT) {
-        sideBrushPower = f->value.toInt();
-        applied = true;
-    }
-    if ((f = findField(fields, "apFallbackOnDisconnect")) && f->type == FIELD_BOOL) {
-        apFallbackOnDisconnect = (f->value == "true");
-        applied = true;
-    }
-    if ((f = findField(fields, "syslogEnabled")) && f->type == FIELD_BOOL) {
-        syslogEnabled = (f->value == "true");
-        applied = true;
-    }
-    if ((f = findField(fields, "syslogIp")) && f->type == FIELD_STRING) {
-        syslogIp = f->value;
-        applied = true;
-    }
-    if ((f = findField(fields, "ntfyTopic")) && f->type == FIELD_STRING) {
-        ntfyTopic = f->value;
-        applied = true;
-    }
-    if ((f = findField(fields, "ntfyEnabled")) && f->type == FIELD_BOOL) {
-        ntfyEnabled = (f->value == "true");
-        applied = true;
-    }
-    if ((f = findField(fields, "ntfyOnDone")) && f->type == FIELD_BOOL) {
-        ntfyOnDone = (f->value == "true");
-        applied = true;
-    }
-    if ((f = findField(fields, "ntfyOnError")) && f->type == FIELD_BOOL) {
-        ntfyOnError = (f->value == "true");
-        applied = true;
-    }
-    if ((f = findField(fields, "ntfyOnAlert")) && f->type == FIELD_BOOL) {
-        ntfyOnAlert = (f->value == "true");
-        applied = true;
-    }
-    if ((f = findField(fields, "ntfyOnDocking")) && f->type == FIELD_BOOL) {
-        ntfyOnDocking = (f->value == "true");
-        applied = true;
-    }
-    if ((f = findField(fields, "scheduleEnabled")) && f->type == FIELD_BOOL) {
-        scheduleEnabled = (f->value == "true");
-        applied = true;
-    }
-    if ((f = findField(fields, "autoRestartEnabled")) && f->type == FIELD_BOOL) {
-        autoRestartEnabled = (f->value == "true");
-        applied = true;
-    }
-    if ((f = findField(fields, "autoRestartHour")) && f->type == FIELD_INT) {
-        autoRestartHour = f->value.toInt();
-        applied = true;
-    }
-    if ((f = findField(fields, "autoRestartMinute")) && f->type == FIELD_INT) {
-        autoRestartMinute = f->value.toInt();
-        applied = true;
-    }
-    if ((f = findField(fields, "restartBeforeClean")) && f->type == FIELD_BOOL) {
-        restartBeforeClean = (f->value == "true");
-        applied = true;
-    }
-    for (int d = 0; d < SCHEDULE_DAYS; d++) { // NOLINT(modernize-loop-convert) index needed for field name prefix
-        for (int s = 0; s < SCHEDULE_SLOTS_PER_DAY; s++) {
-            String prefix = "sched" + String(d);
-            if (s > 0)
-                prefix += "Slot" + String(s);
-            if ((f = findField(fields, (prefix + "Hour").c_str())) && f->type == FIELD_INT) {
-                sched[d].slots[s].hour = f->value.toInt();
+    for (const SettingDef& def: SETTINGS) {
+        if (def.str) {
+            const Field *f = findField(fields, def.json);
+            if (f && f->type == FIELD_STRING) {
+                this->*def.str = f->value;
                 applied = true;
             }
-            if ((f = findField(fields, (prefix + "Min").c_str())) && f->type == FIELD_INT) {
-                sched[d].slots[s].minute = f->value.toInt();
-                applied = true;
-            }
-            if ((f = findField(fields, (prefix + "On").c_str())) && f->type == FIELD_BOOL) {
-                sched[d].slots[s].on = (f->value == "true");
-                applied = true;
-            }
+        } else if (def.num) {
+            applied |= readInt(fields, def.json, this->*def.num);
+        } else {
+            applied |= readBool(fields, def.json, this->*def.flag);
         }
     }
-
+    for (int d = 0; d < SCHEDULE_DAYS; d++) { // NOLINT(modernize-loop-convert) index needed for key names
+        for (int s = 0; s < SCHEDULE_SLOTS_PER_DAY; s++) {
+            SchedSlot& slot = sched[d].slots[s];
+            applied |= readInt(fields, schedJsonKey(d, s, "Hour").c_str(), slot.hour);
+            applied |= readInt(fields, schedJsonKey(d, s, "Min").c_str(), slot.minute);
+            applied |= readBool(fields, schedJsonKey(d, s, "On").c_str(), slot.on);
+        }
+    }
     return applied;
 }

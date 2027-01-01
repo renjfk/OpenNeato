@@ -156,21 +156,19 @@ void SystemManager::checkPendingReboot() {
 
 // -- System health -----------------------------------------------------------
 
-std::vector<Field> SystemHealth::toFields() const {
-    return {
-            {"heap", String(heap), FIELD_INT},
-            {"heapTotal", String(heapTotal), FIELD_INT},
-            {"uptime", String(uptime), FIELD_INT},
-            {"rssi", String(rssi), FIELD_INT},
-            {"fsUsed", String(fsUsed), FIELD_INT},
-            {"fsTotal", String(fsTotal), FIELD_INT},
-            {"ntpSynced", ntpSynced ? "true" : "false", FIELD_BOOL},
-            {"time", String(static_cast<long>(time)), FIELD_INT},
-            {"timeSource", timeSource, FIELD_STRING},
-            {"tz", tz, FIELD_STRING},
-            {"localTime", localTime, FIELD_STRING},
-            {"isDst", isDst ? "true" : "false", FIELD_BOOL},
-    };
+void SystemHealth::writeFields(JsonObject& obj) const {
+    obj.num("heap", heap)
+            .num("heapTotal", heapTotal)
+            .num("uptime", uptime)
+            .num("rssi", rssi)
+            .num("fsUsed", fsUsed)
+            .num("fsTotal", fsTotal)
+            .flag("ntpSynced", ntpSynced)
+            .num("time", time)
+            .str("timeSource", timeSource)
+            .str("tz", tz)
+            .str("localTime", localTime)
+            .flag("isDst", isDst);
 }
 
 SystemHealth SystemManager::getSystemHealth(const String& tz) const {

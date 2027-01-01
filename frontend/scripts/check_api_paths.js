@@ -24,7 +24,8 @@ const IGNORED_PATHS = new Set(["/api/serial"]);
 
 function extractFirmwarePaths() {
     const src = fs.readFileSync(cppPath, "utf8");
-    const re = /(?:registerGetRoute|registerPostRoute|loggedRoute|loggedBodyRoute|server\.on)\s*\(\s*"(\/api\/[^"]+)"/g;
+    const re =
+        /(?:asyncJsonRoute|asyncActionRoute|jsonRoute|actionRoute|loggedRoute|loggedBodyRoute|server\.on)\s*\(\s*"(\/api\/[^"]+)"/g;
     const paths = new Set();
     for (const match of src.matchAll(re)) {
         if (!IGNORED_PATHS.has(match[1])) paths.add(match[1]);

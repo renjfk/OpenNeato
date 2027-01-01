@@ -40,6 +40,85 @@ void WebServer::loggedBodyRoute(const char *path, WebRequestMethodComposite http
             });
 }
 
+void WebServer::asyncJsonRoute(const char *path, AsyncJsonHandler handler) {
+    server.on(path, HTTP_GET, [this, path, handler](AsyncWebServerRequest *request) {
+        lastApiActivity = millis();
+        unsigned long startMs = lastApiActivity;
+        auto weak = request->pause();
+        handler(request, [this, weak, path, startMs](bool ok, const JsonSerializable& data) {
+            auto req = weak.lock();
+            if (!req)
+                return;
+            int status = ok ? 200 : 504;
+            logger.logRequest(HTTP_GET, path, status, millis() - startMs);
+            if (ok)
+                req->send(200, "application/json", data.toJson());
+            else
+                sendError(req.get(), 504, "timeout");
+        });
+    });
+}
+
+void WebServer::asyncActionRoute(const char *path, AsyncActionHandler handler) {
+    server.on(path, HTTP_POST, [this, path, handler](AsyncWebServerRequest *request) {
+        lastApiActivity = millis();
+        unsigned long startMs = lastApiActivity;
+        auto weak = request->pause();
+        bool started = handler(request, [this, weak, path, startMs](bool ok) {
+            auto req = weak.lock();
+            if (!req)
+                return;
+            int status = ok ? 200 : 504;
+            logger.logRequest(HTTP_POST, path, status, millis() - startMs);
+            if (ok)
+                sendOk(req.get());
+            else
+                sendError(req.get(), 504, "timeout");
+        });
+        if (!started) {
+            logger.logRequest(HTTP_POST, path, 503, 0);
+            sendError(request, 503, "unavailable");
+        }
+    });
+}
+
+void WebServer::jsonRoute(const char *path, std::function<String()> json) {
+    loggedRoute(path, HTTP_GET, [json](AsyncWebServerRequest *request) {
+        request->send(200, "application/json", json());
+        return 200;
+    });
+}
+
+void WebServer::actionRoute(const char *path, WebRequestMethodComposite httpMethod, std::function<void()> action) {
+    loggedRoute(path, httpMethod, [action](AsyncWebServerRequest *request) {
+        action();
+        sendOk(request);
+        return 200;
+    });
+}
+
+String WebServer::param(AsyncWebServerRequest *request, const char *name) {
+    const AsyncWebParameter *p = request->getParam(name);
+    return p ? p->value() : String();
+}
+
+// Strip .hs extension so browser saves a plain .jsonl file
+static String downloadName(const String& filename) {
+    if (filename.endsWith(".hs"))
+        return filename.substring(0, filename.length() - 3);
+    return filename;
+}
+
+void WebServer::sendDownload(AsyncWebServerRequest *request, std::shared_ptr<LogReader> reader,
+                             const String& filename) {
+    // Chunked response never blocks; the reader handles decompression
+    AsyncWebServerResponse *response = request->beginChunkedResponse(
+            "application/x-ndjson",
+            [reader](uint8_t *buffer, size_t maxLen, size_t) -> size_t { return reader->read(buffer, maxLen); });
+    response->addHeader("Content-Disposition", "attachment; filename=\"" + downloadName(filename) + "\"");
+    request->send(response);
+}
+
 void WebServer::sendGzipAsset(AsyncWebServerRequest *request, const uint8_t *data, size_t len,
                               const char *contentType) {
     AsyncWebServerResponse *response = request->beginResponse(200, contentType, data, len);
@@ -48,11 +127,11 @@ void WebServer::sendGzipAsset(AsyncWebServerRequest *request, const uint8_t *dat
 }
 
 void WebServer::sendError(AsyncWebServerRequest *request, int code, const String& msg) {
-    request->send(code, "application/json", fieldsToJson({{"error", msg, FIELD_STRING}}));
+    request->send(code, "application/json", JsonObject().str("error", msg).toString());
 }
 
 void WebServer::sendOk(AsyncWebServerRequest *request) {
-    request->send(200, "application/json", fieldsToJson({{"ok", "true", FIELD_BOOL}}));
+    request->send(200, "application/json", JsonObject().flag("ok", true).toString());
 }
 
 void WebServer::begin() {
@@ -121,33 +200,45 @@ void WebServer::registerCrossSiteGuard() {
 void WebServer::registerApiRoutes() {
     // -- Sensor query endpoints ----------------------------------------------
 
-    registerGetRoute("/api/version", neato, &NeatoSerial::getVersion, {});
-    registerGetRoute("/api/charger", neato, &NeatoSerial::getCharger, {});
-    registerGetRoute("/api/analog", neato, &NeatoSerial::getBatteryAnalog, {});
-    registerGetRoute("/api/warranty", neato, &NeatoSerial::getBatteryWarranty, {});
-    registerGetRoute(
-            "/api/motors", neato,
-            static_cast<void (NeatoSerial::*)(std::function<void(bool, const MotorData&)>)>(&NeatoSerial::getMotors),
-            {});
-    registerGetRoute("/api/state", neato, &NeatoSerial::getState, {});
-    registerGetRoute("/api/error", neato, &NeatoSerial::getErr, {});
-    registerGetRoute("/api/lidar", neato, &NeatoSerial::getLdsScan, {});
-    registerGetRoute("/api/user-settings", neato, &NeatoSerial::getUserSettings, {});
+    asyncJsonRoute("/api/version", [this](AsyncWebServerRequest *, const JsonDone& done) { neato.getVersion(done); });
+    asyncJsonRoute("/api/charger", [this](AsyncWebServerRequest *, const JsonDone& done) { neato.getCharger(done); });
+    asyncJsonRoute("/api/analog",
+                   [this](AsyncWebServerRequest *, const JsonDone& done) { neato.getBatteryAnalog(done); });
+    asyncJsonRoute("/api/warranty",
+                   [this](AsyncWebServerRequest *, const JsonDone& done) { neato.getBatteryWarranty(done); });
+    asyncJsonRoute("/api/motors", [this](AsyncWebServerRequest *, const JsonDone& done) { neato.getMotors(done); });
+    asyncJsonRoute("/api/state", [this](AsyncWebServerRequest *, const JsonDone& done) { neato.getState(done); });
+    asyncJsonRoute("/api/error", [this](AsyncWebServerRequest *, const JsonDone& done) { neato.getErr(done); });
+    asyncJsonRoute("/api/lidar", [this](AsyncWebServerRequest *, const JsonDone& done) { neato.getLdsScan(done); });
+    asyncJsonRoute("/api/user-settings",
+                   [this](AsyncWebServerRequest *, const JsonDone& done) { neato.getUserSettings(done); });
 
     // -- Action endpoints ----------------------------------------------------
     // All parameterized actions use query strings: resource URL identifies the
     // command, query params carry arguments (mirrors Neato serial protocol).
 
-    registerPostRoute("/api/clean", neato, &NeatoSerial::clean, {"action"});
-    registerPostRoute("/api/sound", neato, &NeatoSerial::playSound, {"id"});
-    registerPostRoute("/api/power", neato, &NeatoSerial::powerControl, {"action"});
-    registerPostRoute("/api/lidar/rotate", neato, &NeatoSerial::setLdsRotation, {"enable"});
-    registerPostRoute("/api/user-settings", neato, &NeatoSerial::setUserSetting, {"key", "value"});
-    registerPostRoute("/api/clear-errors", neato, &NeatoSerial::clearErrors, {});
-    registerPostRoute("/api/battery/new", neato, &NeatoSerial::newBattery, {});
-    registerGetRoute("/api/schedule/next", scheduler, &Scheduler::getNextScheduleJson);
-    registerPostRoute("/api/schedule/next", scheduler, &Scheduler::requestSkipNextClean);
-    registerDeleteRoute("/api/schedule/next", scheduler, &Scheduler::cancelSkipNextClean);
+    asyncActionRoute("/api/clean", [this](AsyncWebServerRequest *r, const ActionDone& done) {
+        return neato.clean(param(r, "action"), done);
+    });
+    asyncActionRoute("/api/sound", [this](AsyncWebServerRequest *r, const ActionDone& done) {
+        return neato.playSound(static_cast<SoundId>(intParam(r, "id")), done);
+    });
+    asyncActionRoute("/api/power", [this](AsyncWebServerRequest *r, const ActionDone& done) {
+        return neato.powerControl(param(r, "action"), done);
+    });
+    asyncActionRoute("/api/lidar/rotate", [this](AsyncWebServerRequest *r, const ActionDone& done) {
+        return neato.setLdsRotation(boolParam(r, "enable"), done);
+    });
+    asyncActionRoute("/api/user-settings", [this](AsyncWebServerRequest *r, const ActionDone& done) {
+        return neato.setUserSetting(param(r, "key"), param(r, "value"), done);
+    });
+    asyncActionRoute("/api/clear-errors",
+                     [this](AsyncWebServerRequest *, const ActionDone& done) { return neato.clearErrors(done); });
+    asyncActionRoute("/api/battery/new",
+                     [this](AsyncWebServerRequest *, const ActionDone& done) { return neato.newBattery(done); });
+    jsonRoute("/api/schedule/next", [this]() { return scheduler.getNextScheduleJson(); });
+    actionRoute("/api/schedule/next", HTTP_POST, [this]() { scheduler.requestSkipNextClean(); });
+    actionRoute("/api/schedule/next", HTTP_DELETE, [this]() { scheduler.cancelSkipNextClean(); });
 
     // Serial endpoint — send arbitrary serial command, returns raw response.
     // Always available (no debug gate — useful for diagnostics without enabling verbose logging).
@@ -191,23 +282,22 @@ void WebServer::registerManualRoutes() {
     // Register longer paths first — ESPAsyncWebServer matches routes by prefix,
     // so /api/manual would swallow /api/manual/move and /api/manual/motors.
 
-    registerGetRoute("/api/manual/status", manualMgr, &ManualCleanManager::getStatusJson);
-    registerPostRoute("/api/manual/move", manualMgr, &ManualCleanManager::move, {"left", "right", "speed"});
-    registerPostRoute("/api/manual/motors", manualMgr, &ManualCleanManager::setMotors,
-                      {"brush", "vacuum", "sideBrush"});
-    registerPostRoute("/api/manual", manualMgr, &ManualCleanManager::enable, {"enable"});
+    jsonRoute("/api/manual/status", [this]() { return manualMgr.getStatusJson(); });
+    asyncActionRoute("/api/manual/move", [this](AsyncWebServerRequest *r, const ActionDone& done) {
+        return manualMgr.move(intParam(r, "left"), intParam(r, "right"), intParam(r, "speed"), done);
+    });
+    asyncActionRoute("/api/manual/motors", [this](AsyncWebServerRequest *r, const ActionDone& done) {
+        return manualMgr.setMotors(boolParam(r, "brush"), boolParam(r, "vacuum"), boolParam(r, "sideBrush"), done);
+    });
+    asyncActionRoute("/api/manual", [this](AsyncWebServerRequest *r, const ActionDone& done) {
+        return manualMgr.enable(boolParam(r, "enable"), done);
+    });
 
     LOG("WEB", "Manual clean routes registered");
 }
 
 // -- Log file endpoints ------------------------------------------------------
 
-// Strip .hs extension so browser saves a plain .jsonl file
-static String downloadName(const String& filename) {
-    if (filename.endsWith(".hs"))
-        return filename.substring(0, filename.length() - 3);
-    return filename;
-}
 
 static String logListJson(const std::vector<LogFileInfo>& files) {
     String json = "[";
@@ -247,15 +337,7 @@ void WebServer::registerLogRoutes() {
         }
 
         logger.logRequest(HTTP_GET, request->url().c_str(), 200, millis() - startMs);
-
-        // Stream log content via chunked response — reader handles decompression
-        AsyncWebServerResponse *response = request->beginChunkedResponse(
-                "application/x-ndjson",
-                [reader](uint8_t *buffer, size_t maxLen, size_t) -> size_t { return reader->read(buffer, maxLen); });
-
-        response->addHeader("Content-Disposition", "attachment; filename=\"" + downloadName(filename) + "\"");
-
-        request->send(response);
+        sendDownload(request, reader, filename);
     });
 
     // DELETE /api/logs[/filename] — delete all logs or a specific file
@@ -291,9 +373,9 @@ void WebServer::registerSystemRoutes() {
     });
 
     // Actions defer their reboot for 500ms, allowing the response to flush.
-    registerPostRoute("/api/system/restart", sysMgr, &SystemManager::restart);
-    registerPostRoute("/api/system/reset", sysMgr, &SystemManager::factoryReset);
-    registerPostRoute("/api/system/format-fs", sysMgr, &SystemManager::formatFs);
+    actionRoute("/api/system/restart", HTTP_POST, [this]() { sysMgr.restart(); });
+    actionRoute("/api/system/reset", HTTP_POST, [this]() { sysMgr.factoryReset(); });
+    actionRoute("/api/system/format-fs", HTTP_POST, [this]() { sysMgr.formatFs(); });
 
     LOG("WEB", "System routes registered");
 }
@@ -303,7 +385,7 @@ void WebServer::registerSystemRoutes() {
 void WebServer::registerSettingsRoutes() {
 
     // GET /api/settings — all user-configurable settings
-    registerGetRoute("/api/settings", settingsMgr, &SettingsManager::get);
+    jsonRoute("/api/settings", [this]() { return settingsMgr.get().toJson(); });
 
     // PUT /api/settings — partial update (only fields present are written)
     loggedBodyRoute("/api/settings", HTTP_PUT,
@@ -351,18 +433,17 @@ void WebServer::registerFirmwareRoutes() {
 
     // GET /api/firmware/version — current ESP32 firmware version + chip model + robot support status
     loggedRoute("/api/firmware/version", HTTP_GET, [this](AsyncWebServerRequest *request) -> int {
-        std::vector<Field> fields = {
-                {"name", "OpenNeato", FIELD_STRING},
-                {"version", fwMgr.getFirmwareVersion(), FIELD_STRING},
-                {"chip", fwMgr.getChipModel(), FIELD_STRING},
-                {"model", neato.getModelName(), FIELD_STRING},
-                {"hostname", settingsMgr.get().hostname, FIELD_STRING},
-                {"supported", isSupportedModel(neato.getModelName()) ? "true" : "false", FIELD_BOOL},
-                {"identifying", neato.isIdentifying() ? "true" : "false", FIELD_BOOL},
-                {"repositoryUrl", "https://github.com/renjfk/OpenNeato", FIELD_STRING},
-                {"license", "MIT", FIELD_STRING},
-        };
-        request->send(200, "application/json", fieldsToJson(fields));
+        JsonObject obj;
+        obj.str("name", "OpenNeato")
+                .str("version", fwMgr.getFirmwareVersion())
+                .str("chip", fwMgr.getChipModel())
+                .str("model", neato.getModelName())
+                .str("hostname", settingsMgr.get().hostname)
+                .flag("supported", isSupportedModel(neato.getModelName()))
+                .flag("identifying", neato.isIdentifying())
+                .str("repositoryUrl", "https://github.com/renjfk/OpenNeato")
+                .str("license", "MIT");
+        request->send(200, "application/json", obj.toString());
         return 200;
     });
 
@@ -438,20 +519,14 @@ void WebServer::registerMapRoutes() {
                 if (i > 0)
                     json += ",";
                 const auto& s = sessions[i];
-                json += R"({"name":")" + s.name + R"(","size":)" + String(static_cast<unsigned long>(s.size)) +
-                        R"(,"compressed":)" + String(s.compressed ? "true" : "false") + R"(,"recording":)" +
-                        String(s.recording ? "true" : "false");
-                if (s.session.length() > 0) {
-                    json += ",\"session\":" + s.session;
-                } else {
-                    json += ",\"session\":null";
-                }
-                if (s.summary.length() > 0) {
-                    json += ",\"summary\":" + s.summary;
-                } else {
-                    json += ",\"summary\":null";
-                }
-                json += "}";
+                json += JsonObject()
+                                .str("name", s.name)
+                                .num("size", s.size)
+                                .flag("compressed", s.compressed)
+                                .flag("recording", s.recording)
+                                .raw("session", s.session.isEmpty() ? String("null") : s.session)
+                                .raw("summary", s.summary.isEmpty() ? String("null") : s.summary)
+                                .toString();
             }
             json += "]";
             logger.logRequest(HTTP_GET, "/api/history", 200, millis() - startMs);
@@ -468,14 +543,7 @@ void WebServer::registerMapRoutes() {
         }
 
         logger.logRequest(HTTP_GET, request->url().c_str(), 200, millis() - startMs);
-
-        AsyncWebServerResponse *response = request->beginChunkedResponse(
-                "application/x-ndjson",
-                [reader](uint8_t *buffer, size_t maxLen, size_t) -> size_t { return reader->read(buffer, maxLen); });
-
-        response->addHeader("Content-Disposition", "attachment; filename=\"" + downloadName(suffix) + "\"");
-
-        request->send(response);
+        sendDownload(request, reader, suffix);
     });
 
     // DELETE /api/history[/filename] — delete one or all sessions
@@ -539,18 +607,23 @@ void WebServer::registerMapRoutes() {
 
 void WebServer::registerWiFiRoutes() {
     // GET /api/wifi/status , STA + fallback AP snapshot
-    registerGetRoute("/api/wifi/status", wifiMgr, &WiFiManager::getStatus, {});
+    asyncJsonRoute("/api/wifi/status",
+                   [this](AsyncWebServerRequest *, const JsonDone& done) { wifiMgr.getStatus(done); });
 
     // GET /api/wifi/scan , list nearby networks
-    registerGetRoute("/api/wifi/scan", wifiMgr, &WiFiManager::scanNetworks, {});
+    asyncJsonRoute("/api/wifi/scan",
+                   [this](AsyncWebServerRequest *, const JsonDone& done) { wifiMgr.scanNetworks(done); });
 
     // POST /api/wifi/connect?ssid=&password= , save credentials and connect.
     // On success the device reboots into normal STA mode; on failure the
     // fallback AP stays up so the user can retry.
-    registerPostRoute("/api/wifi/connect", wifiMgr, &WiFiManager::connect, {"ssid", "password"});
+    asyncActionRoute("/api/wifi/connect", [this](AsyncWebServerRequest *r, const ActionDone& done) {
+        return wifiMgr.connect(param(r, "ssid"), param(r, "password"), done);
+    });
 
     // POST /api/wifi/disconnect , clear credentials and drop the connection
-    registerPostRoute("/api/wifi/disconnect", wifiMgr, &WiFiManager::disconnect, {});
+    asyncActionRoute("/api/wifi/disconnect",
+                     [this](AsyncWebServerRequest *, const ActionDone& done) { return wifiMgr.disconnect(done); });
 
     LOG("WEB", "WiFi routes registered");
 }

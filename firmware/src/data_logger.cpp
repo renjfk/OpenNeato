@@ -5,95 +5,10 @@
 #include <ctime>
 #include <esp_system.h>
 
-// -- CompressedLogReader (streaming decompression) ---------------------------
-
-size_t CompressedLogReader::read(uint8_t *buffer, size_t maxLen) {
-    if (finished)
-        return 0;
-
-    size_t totalWritten = 0;
-
-    while (totalWritten < maxLen) {
-        // Try polling decompressed output first
-        size_t polled = 0;
-        HSD_poll_res pres = heatshrink_decoder_poll(&hsd, buffer + totalWritten, maxLen - totalWritten, &polled);
-        if (pres < 0) {
-            finished = true;
-            return totalWritten;
-        }
-        totalWritten += polled;
-
-        if (pres == HSDR_POLL_MORE)
-            continue;
-
-        // Decoder needs more input — refill from file if needed
-        if (inBufOff >= inBufLen) {
-            if (inputDone) {
-                HSD_finish_res fres = heatshrink_decoder_finish(&hsd);
-                if (fres == HSDR_FINISH_DONE) {
-                    finished = true;
-                    return totalWritten;
-                }
-                continue;
-            }
-
-            size_t bytesRead = file.read(inBuf, sizeof(inBuf));
-            if (bytesRead == 0) {
-                inputDone = true;
-                continue;
-            }
-            inBufLen = bytesRead;
-            inBufOff = 0;
-        }
-
-        // Sink input into decoder
-        size_t sunk = 0;
-        HSD_sink_res sres = heatshrink_decoder_sink(&hsd, inBuf + inBufOff, inBufLen - inBufOff, &sunk);
-        if (sres < 0) {
-            finished = true;
-            return totalWritten;
-        }
-        inBufOff += sunk;
-    }
-
-    return totalWritten;
-}
-
-// -- BufferedLogReader (file + unflushed buffer) -----------------------------
-
-size_t BufferedLogReader::read(uint8_t *buffer, size_t maxLen) {
-    size_t total = 0;
-
-    // Phase 1: drain the file
-    if (file) {
-        size_t n = file.read(buffer, maxLen);
-        if (n > 0) {
-            total += n;
-            if (total >= maxLen)
-                return total;
-        }
-        file.close();
-    }
-
-    // Phase 2: serve unflushed buffer tail
-    size_t remaining = tail.length() - tailOff;
-    if (remaining == 0)
-        return total;
-    size_t chunk = (maxLen - total < remaining) ? maxLen - total : remaining;
-    memcpy(buffer + total, tail.c_str() + tailOff, chunk);
-    tailOff += chunk;
-    total += chunk;
-    return total;
-}
-
 // -- LogFileInfo -------------------------------------------------------------
 
-std::vector<Field> LogFileInfo::toFields() const {
-    return {
-            {"name", name, FIELD_STRING},
-            {"size", String(size), FIELD_INT},
-            {"compressed", compressed ? "true" : "false", FIELD_BOOL},
-    };
+void LogFileInfo::writeFields(JsonObject& obj) const {
+    obj.str("name", name).num("size", size).flag("compressed", compressed);
 }
 
 // -- Constructor -------------------------------------------------------------
@@ -141,39 +56,27 @@ void DataLogger::tick() {
     // Flush write buffer to filesystem when interval elapsed or buffer full
     if (!writeBuffer.empty()) {
         bool intervalElapsed = millis() - lastFlushMs >= LOG_FLUSH_INTERVAL_MS;
-        bool bufferFull = writeBuffer.size() >= LOG_FLUSH_MAX_LINES;
+        bool bufferFull = writeBuffer.count() >= LOG_FLUSH_MAX_LINES;
         if (intervalElapsed || bufferFull) {
             flushBuffer();
         }
     }
 
     // Incremental compression (one chunk per loop iteration)
-    if (compressing) {
-        if (compressStep()) {
-            // Compression complete — clean up source file
-            compressSrc.close();
-            compressDst.close();
-
-            LOG("DLOG", "Compressed %u -> %u bytes (%.0f%%)", compressTotalIn, compressTotalOut,
-                compressTotalIn > 0
-                        ? (100.0f * static_cast<float>(compressTotalOut) / static_cast<float>(compressTotalIn))
-                        : 0.0f);
-
-            SPIFFS.remove(pendingSrcPath);
-            compressing = false;
-        }
+    if (compressor.isActive() && compressor.step()) {
+        LOG("DLOG", "Compressed %u -> %u bytes", compressor.bytesIn(), compressor.bytesOut());
     }
 
     // Enforce space and file count limits - throttled to once per 30s.
     // Previously ran every 50ms tick, causing constant directory scans
     // that block the main loop and degrade serial response times.
-    if (!compressing && !bulkDeletePending && enforceLimitsTicker.elapsed(LOG_ENFORCE_LIMITS_MS)) {
-        enforceLimits();
+    if (!compressor.isActive() && !bulkDeletePending && enforceLimitsTicker.elapsed(LOG_ENFORCE_LIMITS_MS)) {
+        pruneOldest(LOG_DIR, LOG_MAX_FS_PERCENT, LOG_MIN_FS_PERCENT, LOG_MAX_FILES, "current.jsonl");
     }
 
     // Deferred rotation: start compression if rotation was requested
-    if (rotationPending && !compressing) {
-        startCompression();
+    if (rotationPending && !compressor.isActive()) {
+        compressor.start(pendingSrcPath, pendingSrcPath + ".hs");
         rotationPending = false;
     }
 
@@ -197,27 +100,9 @@ void DataLogger::bufferLine(const String& jsonLine) {
     // and get flushed once begin() mounts SPIFFS. This allows early-boot
     // events (WiFi connect, NTP) to be captured before dataLogger.begin().
     // Cap the buffer to prevent unbounded heap growth if filesystem init is delayed.
-    if (writeBuffer.size() >= LOG_FLUSH_MAX_LINES * 4)
+    if (writeBuffer.count() >= LOG_FLUSH_MAX_LINES * 4)
         return;
-    writeBuffer.push_back(jsonLine);
-}
-
-size_t DataLogger::bufferBytes() const {
-    size_t total = 0;
-    for (const auto& line: writeBuffer) {
-        total += line.length() + 1; // +1 for newline from println()
-    }
-    return total;
-}
-
-String DataLogger::snapshotBuffer() const {
-    String result;
-    result.reserve(bufferBytes());
-    for (const auto& line: writeBuffer) {
-        result += line;
-        result += '\n';
-    }
-    return result;
+    writeBuffer.push(jsonLine);
 }
 
 void DataLogger::flushBuffer() {
@@ -231,183 +116,20 @@ void DataLogger::flushBuffer() {
         return;
     }
 
-    // Build a single string and write once to minimize filesystem overhead.
-    // Previously each println() triggered a separate metadata update,
-    // causing stalls that blocked the UART state machine.
-    String batch;
-    batch.reserve(bufferBytes());
-    for (const auto& line: writeBuffer) {
-        batch += line;
-        batch += '\n';
-    }
-    size_t written = f.write(reinterpret_cast<const uint8_t *>(batch.c_str()), batch.length());
-    currentFileSize += written;
+    // A single write avoids per-line metadata updates that stall the UART state machine
+    currentFileSize += writeBuffer.writeTo(f);
     f.close();
-    writeBuffer.clear();
     lastFlushMs = millis();
 
     // Check if rotation is needed (deferred — actual compression happens in loop())
-    if (currentFileSize >= LOG_MAX_FILE_SIZE && !rotationPending && !compressing) {
-        String baseName = String(LOG_DIR) + "/" + String(static_cast<long>(sysMgr.now()));
-        pendingSrcPath = baseName + ".jsonl";
-        pendingDstPath = baseName + ".jsonl.hs";
-        LOG("DLOG", "Rotating log -> %s (%u bytes)", pendingDstPath.c_str(), currentFileSize);
+    if (currentFileSize >= LOG_MAX_FILE_SIZE && !rotationPending && !compressor.isActive()) {
+        pendingSrcPath = String(LOG_DIR) + "/" + String(static_cast<long>(sysMgr.now())) + ".jsonl";
+        LOG("DLOG", "Rotating log -> %s.hs (%u bytes)", pendingSrcPath.c_str(), currentFileSize);
 
         // Rename current log to uncompressed archive (fast, ~5ms)
         SPIFFS.rename(LOG_CURRENT_FILE, pendingSrcPath);
         currentFileSize = 0;
         rotationPending = true;
-    }
-}
-
-// -- Incremental compression -------------------------------------------------
-
-void DataLogger::startCompression() {
-    compressSrc = SPIFFS.open(pendingSrcPath, FILE_READ);
-    if (!compressSrc) {
-        LOG("DLOG", "Compression failed: cannot open source %s", pendingSrcPath.c_str());
-        return;
-    }
-
-    compressDst = SPIFFS.open(pendingDstPath, FILE_WRITE);
-    if (!compressDst) {
-        LOG("DLOG", "Compression failed: cannot open dest %s", pendingDstPath.c_str());
-        compressSrc.close();
-        return;
-    }
-
-    heatshrink_encoder_reset(&compressEncoder);
-    compressInputDone = false;
-    compressTotalIn = 0;
-    compressTotalOut = 0;
-    compressing = true;
-}
-
-bool DataLogger::compressStep() {
-    // Process one chunk of input per call (~5ms of filesystem I/O)
-    static const size_t CHUNK_SIZE = 512;
-    uint8_t inBuf[CHUNK_SIZE];
-    uint8_t outBuf[CHUNK_SIZE];
-
-    if (!compressInputDone) {
-        // Read one chunk from source
-        int bytesRead = compressSrc.read(inBuf, CHUNK_SIZE);
-        if (bytesRead <= 0) {
-            compressInputDone = true;
-        } else {
-            // Sink all bytes from this chunk into the encoder
-            size_t offset = 0;
-            while (offset < static_cast<size_t>(bytesRead)) {
-                size_t sunk = 0;
-                HSE_sink_res sres =
-                        heatshrink_encoder_sink(&compressEncoder, inBuf + offset, bytesRead - offset, &sunk);
-                if (sres < 0) {
-                    LOG("DLOG", "Heatshrink sink error");
-                    compressSrc.close();
-                    compressDst.close();
-                    SPIFFS.remove(pendingDstPath);
-                    compressing = false;
-                    // Fall back to uncompressed archive (source already renamed)
-                    return true;
-                }
-                offset += sunk;
-                compressTotalIn += sunk;
-
-                // Poll for compressed output
-                size_t outSz = 0;
-                HSE_poll_res pres;
-                do {
-                    pres = heatshrink_encoder_poll(&compressEncoder, outBuf, CHUNK_SIZE, &outSz);
-                    if (pres < 0) {
-                        LOG("DLOG", "Heatshrink poll error");
-                        compressSrc.close();
-                        compressDst.close();
-                        SPIFFS.remove(pendingDstPath);
-                        compressing = false;
-                        return true;
-                    }
-                    if (outSz > 0) {
-                        compressDst.write(outBuf, outSz);
-                        compressTotalOut += outSz;
-                    }
-                } while (pres == HSER_POLL_MORE);
-            }
-        }
-        return false; // More work to do
-    }
-
-    // Input exhausted — finish encoding
-    HSE_finish_res fres = heatshrink_encoder_finish(&compressEncoder);
-    if (fres < 0) {
-        LOG("DLOG", "Heatshrink finish error");
-        compressSrc.close();
-        compressDst.close();
-        SPIFFS.remove(pendingDstPath);
-        compressing = false;
-        return true;
-    }
-
-    // Poll remaining compressed output
-    size_t outSz = 0;
-    HSE_poll_res pres;
-    do {
-        pres = heatshrink_encoder_poll(&compressEncoder, outBuf, CHUNK_SIZE, &outSz);
-        if (pres < 0) {
-            LOG("DLOG", "Heatshrink poll error during finish");
-            compressSrc.close();
-            compressDst.close();
-            SPIFFS.remove(pendingDstPath);
-            compressing = false;
-            return true;
-        }
-        if (outSz > 0) {
-            compressDst.write(outBuf, outSz);
-            compressTotalOut += outSz;
-        }
-    } while (pres == HSER_POLL_MORE);
-
-    // HSER_FINISH_MORE means more finish passes needed
-    return (fres == HSER_FINISH_DONE);
-}
-
-void DataLogger::enforceLimits() {
-    // Count archived files, sum log directory size, and find the oldest in one pass
-    int archiveCount = 0;
-    size_t logDirBytes = 0;
-    String oldest;
-    File root = SPIFFS.open(LOG_DIR);
-    if (!root || !root.isDirectory())
-        return;
-
-    File entry = root.openNextFile();
-    while (entry) {
-        String name = String(entry.name());
-        logDirBytes += entry.size();
-        if ((name.endsWith(".jsonl") || name.endsWith(".jsonl.hs")) && name != "current.jsonl") {
-            archiveCount++;
-            if (oldest.isEmpty() || name < oldest) {
-                oldest = name;
-            }
-        }
-        entry = root.openNextFile();
-    }
-
-    if (oldest.isEmpty())
-        return;
-
-    // Log budget: total filesystem cap minus what non-log data uses, but always at least 10%
-    size_t total = SPIFFS.totalBytes();
-    size_t globalCap = (total * LOG_MAX_FS_PERCENT) / 100;
-    size_t nonLogBytes = SPIFFS.usedBytes() > logDirBytes ? SPIFFS.usedBytes() - logDirBytes : 0;
-    size_t available = globalCap > nonLogBytes ? globalCap - nonLogBytes : 0;
-    size_t minReserved = (total * LOG_MIN_FS_PERCENT) / 100;
-    size_t logBudget = available > minReserved ? available : minReserved;
-
-    if (logDirBytes > logBudget || archiveCount > LOG_MAX_FILES) {
-        String fullPath = String(LOG_DIR) + "/" + oldest;
-        LOG("DLOG", "Limit: deleting %s (files=%d, logBytes=%u/%u)", fullPath.c_str(), archiveCount, logDirBytes,
-            logBudget);
-        SPIFFS.remove(fullPath);
     }
 }
 
@@ -430,14 +152,13 @@ void DataLogger::sendSyslog(const String& line) {
 
 // -- Public logging methods --------------------------------------------------
 
-void DataLogger::logEvent(const String& type, const std::vector<Field>& fields) {
+void DataLogger::logEvent(const char *type, const JsonObject& data) {
     // Skip if logging is off — no filesystem I/O, no buffer growth.
     // If logLevelCheck is not yet wired (null during early boot), default to off.
     if (!logLevelCheck || logLevelCheck() == LOG_LEVEL_OFF)
         return;
 
-    String line = "{\"t\":" + String(static_cast<long>(sysMgr.now())) + ",\"typ\":\"" + type + "\",\"d\":{" +
-                  fieldsToJsonInner(fields) + "}}";
+    String line = JsonObject().num("t", sysMgr.now()).str("typ", type).raw("d", data.toString()).toString();
 
     // Route to syslog (UDP) or flash buffer based on syslog setting.
     // When syslog is enabled, skip flash writes entirely to avoid wear.
@@ -449,6 +170,13 @@ void DataLogger::logEvent(const String& type, const std::vector<Field>& fields) 
         }
     }
     bufferLine(line);
+}
+
+// Log an event whose data starts with a tag field (e.g. {"event":"..."}) followed by extra fields.
+void DataLogger::logTagged(const char *type, const char *tagKey, const String& tag, const JsonObject& extra) {
+    JsonObject data;
+    data.str(tagKey, tag).merge(extra);
+    logEvent(type, data);
 }
 
 static const char *httpMethodStr(WebRequestMethodComposite method) {
@@ -464,40 +192,29 @@ static const char *httpMethodStr(WebRequestMethodComposite method) {
 }
 
 void DataLogger::logRequest(WebRequestMethodComposite method, const String& path, int status, unsigned long ms) {
-    logEvent("request", {{"method", httpMethodStr(method), FIELD_STRING},
-                         {"path", path, FIELD_STRING},
-                         {"status", String(status), FIELD_INT},
-                         {"ms", String(ms), FIELD_INT}});
+    logEvent("request",
+             JsonObject().str("method", httpMethodStr(method)).str("path", path).num("status", status).num("ms", ms));
 }
 
-void DataLogger::logWifi(const String& event, const std::vector<Field>& extra) {
-    std::vector<Field> fields = {{"event", event, FIELD_STRING}};
-    fields.insert(fields.end(), extra.begin(), extra.end());
-    logEvent("wifi", fields);
+void DataLogger::logWifi(const String& event, const JsonObject& extra) {
+    logTagged("wifi", "event", event, extra);
 }
 
-void DataLogger::logOta(const String& event, const std::vector<Field>& extra) {
-    std::vector<Field> fields = {{"event", event, FIELD_STRING}};
-    fields.insert(fields.end(), extra.begin(), extra.end());
-    logEvent("ota", fields);
+void DataLogger::logOta(const String& event, const JsonObject& extra) {
+    logTagged("ota", "event", event, extra);
 }
 
-void DataLogger::logNtp(const String& event, const std::vector<Field>& extra) {
-    std::vector<Field> fields = {{"event", event, FIELD_STRING}};
-    fields.insert(fields.end(), extra.begin(), extra.end());
-    logEvent("ntp", fields);
+void DataLogger::logNtp(const String& event, const JsonObject& extra) {
+    logTagged("ntp", "event", event, extra);
 }
 
-void DataLogger::logGenericEvent(const String& category, const std::vector<Field>& extra) {
-    std::vector<Field> fields = {{"category", category, FIELD_STRING}};
-    fields.insert(fields.end(), extra.begin(), extra.end());
-    logEvent("event", fields);
+void DataLogger::logGenericEvent(const String& category, const JsonObject& extra) {
+    logTagged("event", "category", category, extra);
 }
 
 void DataLogger::logNotification(const String& category, const String& message, bool success) {
-    logEvent("event", {{"category", category, FIELD_STRING},
-                       {"msg", message, FIELD_STRING},
-                       {"status", success ? "ok" : "fail", FIELD_STRING}});
+    logEvent("event",
+             JsonObject().str("category", category).str("msg", message).str("status", success ? "ok" : "fail"));
 }
 
 void DataLogger::logBootEvent() {
@@ -536,7 +253,7 @@ void DataLogger::logBootEvent() {
             break;
     }
 
-    logEvent("boot", {{"reason", reasonStr, FIELD_STRING}, {"heap", String(ESP.getFreeHeap()), FIELD_INT}});
+    logEvent("boot", JsonObject().str("reason", reasonStr).num("heap", ESP.getFreeHeap()));
 }
 
 // -- NeatoSerial logger hook -------------------------------------------------
@@ -583,14 +300,11 @@ void DataLogger::onCommand(const String& cmd, CommandStatus status, unsigned lon
     }
 
     // Log command metadata; include raw response only at debug level
-    std::vector<Field> fields = {{"cmd", cmd, FIELD_STRING},
-                                 {"status", statusStr, FIELD_STRING},
-                                 {"ms", String(ms), FIELD_INT},
-                                 {"q", String(queueDepth), FIELD_INT},
-                                 {"bytes", String(respBytes), FIELD_INT}};
+    JsonObject data;
+    data.str("cmd", cmd).str("status", statusStr).num("ms", ms).num("q", queueDepth).num("bytes", respBytes);
     if (level >= LOG_LEVEL_DEBUG)
-        fields.push_back({"resp", raw, FIELD_STRING});
-    logEvent("command", fields);
+        data.str("resp", raw);
+    logEvent("command", data);
 }
 
 // -- Log file management -----------------------------------------------------
@@ -604,7 +318,7 @@ std::vector<LogFileInfo> DataLogger::listLogs() {
     // Size from tracked flushed bytes + unflushed buffer estimate (no filesystem I/O).
     LogFileInfo current;
     current.name = "current.jsonl";
-    current.size = currentFileSize + bufferBytes();
+    current.size = currentFileSize + writeBuffer.bytes();
     files.push_back(current);
 
     // List archived logs
@@ -615,7 +329,7 @@ std::vector<LogFileInfo> DataLogger::listLogs() {
     File entry = root.openNextFile();
     while (entry) {
         String name = String(entry.name());
-        if ((name.endsWith(".jsonl.hs") || name.endsWith(".jsonl")) && name != "current.jsonl") {
+        if (isJsonlFile(name) && name != "current.jsonl") {
             LogFileInfo info;
             info.name = name;
             info.size = entry.size();
@@ -632,36 +346,18 @@ std::shared_ptr<LogReader> DataLogger::readLog(const String& filename) {
     if (!fsReady)
         return nullptr;
 
-    String path;
-    if (filename == "current.jsonl") {
-        path = LOG_CURRENT_FILE;
-    } else {
-        path = String(LOG_DIR) + "/" + filename;
-    }
+    if (filename != "current.jsonl")
+        return openFileReader(String(LOG_DIR) + "/" + filename);
 
-    // For current.jsonl: serve file content + unflushed buffer as a single stream.
+    // current.jsonl: serve file content + unflushed buffer as a single stream.
     // The file may not exist yet if nothing has been flushed, but buffer may have data.
-    if (filename == "current.jsonl") {
-        String tail = snapshotBuffer();
-        File f;
-        if (SPIFFS.exists(path))
-            f = SPIFFS.open(path, FILE_READ);
-        if (!f && tail.isEmpty())
-            return nullptr;
-        return std::make_shared<BufferedLogReader>(std::move(f), std::move(tail));
-    }
-
-    if (!SPIFFS.exists(path))
+    String tail = writeBuffer.joined();
+    File f;
+    if (SPIFFS.exists(LOG_CURRENT_FILE))
+        f = SPIFFS.open(LOG_CURRENT_FILE, FILE_READ);
+    if (!f && tail.isEmpty())
         return nullptr;
-
-    File f = SPIFFS.open(path, FILE_READ);
-    if (!f)
-        return nullptr;
-
-    if (filename.endsWith(".hs")) {
-        return std::make_shared<CompressedLogReader>(std::move(f));
-    }
-    return std::make_shared<PlainLogReader>(std::move(f));
+    return std::make_shared<BufferedLogReader>(std::move(f), std::move(tail));
 }
 
 bool DataLogger::deleteLog(const String& filename) {
@@ -697,7 +393,7 @@ void DataLogger::deleteAllLogs() {
         File entry = root.openNextFile();
         while (entry) {
             String name = String(entry.name());
-            if (name.endsWith(".jsonl") || name.endsWith(".jsonl.hs")) {
+            if (isJsonlFile(name)) {
                 bulkDeletePaths.push_back(String(LOG_DIR) + "/" + name);
             }
             entry = root.openNextFile();

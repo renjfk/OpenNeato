@@ -367,19 +367,19 @@ bool ManualCleanManager::isMoveAllowed(int leftMM, int rightMM) {
 // -- Status JSON (no serial I/O) ---------------------------------------------
 
 String ManualCleanManager::getStatusJson() const {
-    return fieldsToJson({
-            {"active", active ? "true" : "false", FIELD_BOOL},
-            {"brush", brushOn ? "true" : "false", FIELD_BOOL},
-            {"vacuum", vacuumOn ? "true" : "false", FIELD_BOOL},
-            {"sideBrush", sideBrushOn ? "true" : "false", FIELD_BOOL},
-            {"lifted", wheelLifted ? "true" : "false", FIELD_BOOL},
-            {"bumperFrontLeft", bumperFrontLeft ? "true" : "false", FIELD_BOOL},
-            {"bumperFrontRight", bumperFrontRight ? "true" : "false", FIELD_BOOL},
-            {"bumperSideLeft", bumperSideLeft ? "true" : "false", FIELD_BOOL},
-            {"bumperSideRight", bumperSideRight ? "true" : "false", FIELD_BOOL},
-            {"stallFront", stallFront ? "true" : "false", FIELD_BOOL},
-            {"stallRear", stallRear ? "true" : "false", FIELD_BOOL},
-    });
+    return JsonObject()
+            .flag("active", active)
+            .flag("brush", brushOn)
+            .flag("vacuum", vacuumOn)
+            .flag("sideBrush", sideBrushOn)
+            .flag("lifted", wheelLifted)
+            .flag("bumperFrontLeft", bumperFrontLeft)
+            .flag("bumperFrontRight", bumperFrontRight)
+            .flag("bumperSideLeft", bumperSideLeft)
+            .flag("bumperSideRight", bumperSideRight)
+            .flag("stallFront", stallFront)
+            .flag("stallRear", stallRear)
+            .toString();
 }
 
 // -- Motor helpers -----------------------------------------------------------

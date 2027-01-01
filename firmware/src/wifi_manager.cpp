@@ -6,27 +6,21 @@
 
 // -- Helper structs ----------------------------------------------------------
 
-std::vector<Field> WiFiStatus::toFields() const {
-    return {
-            {"staConnected", staConnected ? "true" : "false", FIELD_BOOL},
-            {"ssid", ssid, FIELD_STRING},
-            {"ip", ip, FIELD_STRING},
-            {"rssi", String(rssi), FIELD_INT},
-            {"apActive", apActive ? "true" : "false", FIELD_BOOL},
-            {"apSsid", apSsid, FIELD_STRING},
-            {"apIp", apIp, FIELD_STRING},
-            {"apClients", String(apClients), FIELD_INT},
-            {"apFallbackOnDisconnect", apFallbackOnDisconnect ? "true" : "false", FIELD_BOOL},
-            {"lastError", lastError, FIELD_STRING},
-    };
+void WiFiStatus::writeFields(JsonObject& obj) const {
+    obj.flag("staConnected", staConnected)
+            .str("ssid", ssid)
+            .str("ip", ip)
+            .num("rssi", rssi)
+            .flag("apActive", apActive)
+            .str("apSsid", apSsid)
+            .str("apIp", apIp)
+            .num("apClients", apClients)
+            .flag("apFallbackOnDisconnect", apFallbackOnDisconnect)
+            .str("lastError", lastError);
 }
 
-std::vector<Field> WiFiNetwork::toFields() const {
-    return {
-            {"ssid", ssid, FIELD_STRING},
-            {"rssi", String(rssi), FIELD_INT},
-            {"open", open ? "true" : "false", FIELD_BOOL},
-    };
+void WiFiNetwork::writeFields(JsonObject& obj) const {
+    obj.str("ssid", ssid).num("rssi", rssi).flag("open", open);
 }
 
 String WiFiScanResult::toJson() const {
@@ -60,12 +54,13 @@ void WiFiManager::begin() {
             startMdns();
 
             // Log successful boot connection with diagnostics
-            dataLogger.logWifi("boot_connect", {{"ssid", ssid, FIELD_STRING},
-                                                {"ip", WiFi.localIP().toString(), FIELD_STRING},
-                                                {"rssi", String(WiFi.RSSI()), FIELD_INT},
-                                                {"channel", String(WiFi.channel()), FIELD_INT},
-                                                {"bssid", WiFi.BSSIDstr(), FIELD_STRING},
-                                                {"txPower", String(WiFi.getTxPower()), FIELD_INT}});
+            dataLogger.logWifi("boot_connect", JsonObject()
+                                                       .str("ssid", ssid)
+                                                       .str("ip", WiFi.localIP().toString())
+                                                       .num("rssi", WiFi.RSSI())
+                                                       .num("channel", WiFi.channel())
+                                                       .str("bssid", WiFi.BSSIDstr())
+                                                       .num("txPower", static_cast<int>(WiFi.getTxPower())));
             return;
         }
         LOG("WIFI", "Failed to connect with saved credentials");
@@ -73,7 +68,7 @@ void WiFiManager::begin() {
 
         // Log boot connection failure
         dataLogger.logWifi("boot_connect_fail",
-                           {{"ssid", ssid, FIELD_STRING}, {"status", String(WiFi.status()), FIELD_INT}});
+                           JsonObject().str("ssid", ssid).num("status", static_cast<int>(WiFi.status())));
     } else {
         LOG("WIFI", "No saved credentials found");
     }
@@ -432,13 +427,14 @@ void WiFiManager::tick() {
         LOG("WIFI", "Reconnected! IP: %s, RSSI: %d, attempt: %lu", WiFi.localIP().toString().c_str(), WiFi.RSSI(),
             reconnectAttemptCount);
 
-        dataLogger.logWifi("reconnect_ok", {{"ssid", ssid, FIELD_STRING},
-                                            {"ip", WiFi.localIP().toString(), FIELD_STRING},
-                                            {"rssi", String(WiFi.RSSI()), FIELD_INT},
-                                            {"channel", String(WiFi.channel()), FIELD_INT},
-                                            {"bssid", WiFi.BSSIDstr(), FIELD_STRING},
-                                            {"attempt", String(reconnectAttemptCount), FIELD_INT},
-                                            {"ms", String(reconnectMs), FIELD_INT}});
+        dataLogger.logWifi("reconnect_ok", JsonObject()
+                                                   .str("ssid", ssid)
+                                                   .str("ip", WiFi.localIP().toString())
+                                                   .num("rssi", WiFi.RSSI())
+                                                   .num("channel", WiFi.channel())
+                                                   .str("bssid", WiFi.BSSIDstr())
+                                                   .num("attempt", reconnectAttemptCount)
+                                                   .num("ms", reconnectMs));
         reconnectBackoff = WIFI_RECONNECT_INTERVAL; // Reset backoff on success
         setInterval(reconnectBackoff);
         reconnectAttemptCount = 0;
@@ -450,11 +446,12 @@ void WiFiManager::tick() {
         LOG("WIFI", "Reconnect failed (status=%d), next attempt in %lu ms", WiFi.status(), reconnectBackoff);
         lastStaError = wifiStatusReason(WiFi.status());
 
-        dataLogger.logWifi("reconnect_fail", {{"ssid", ssid, FIELD_STRING},
-                                              {"status", String(WiFi.status()), FIELD_INT},
-                                              {"attempt", String(reconnectAttemptCount), FIELD_INT},
-                                              {"backoff", String(reconnectBackoff), FIELD_INT},
-                                              {"ms", String(reconnectMs), FIELD_INT}});
+        dataLogger.logWifi("reconnect_fail", JsonObject()
+                                                     .str("ssid", ssid)
+                                                     .num("status", static_cast<int>(WiFi.status()))
+                                                     .num("attempt", reconnectAttemptCount)
+                                                     .num("backoff", reconnectBackoff)
+                                                     .num("ms", reconnectMs));
     }
 }
 
@@ -522,13 +519,13 @@ void WiFiManager::startAccessPoint() {
     bool ok = WiFi.softAP(ssid.c_str(), nullptr, AP_CHANNEL, /*ssid_hidden=*/0, AP_MAX_CONNECTIONS);
     if (!ok) {
         LOG("WIFI", "softAP() failed");
-        dataLogger.logWifi("ap_start_fail", {{"ssid", ssid, FIELD_STRING}});
+        dataLogger.logWifi("ap_start_fail", JsonObject().str("ssid", ssid));
         return;
     }
 
     apActive = true;
     LOG("WIFI", "AP active: SSID=%s IP=%s", ssid.c_str(), WiFi.softAPIP().toString().c_str());
-    dataLogger.logWifi("ap_start", {{"ssid", ssid, FIELD_STRING}, {"ip", WiFi.softAPIP().toString(), FIELD_STRING}});
+    dataLogger.logWifi("ap_start", JsonObject().str("ssid", ssid).str("ip", WiFi.softAPIP().toString()));
     startMdns();
 }
 
@@ -655,7 +652,7 @@ bool WiFiManager::connect(const String& ssid, const String& password, std::funct
     }
 
     LOG("WIFI", "API connect request: %s", ssid.c_str());
-    dataLogger.logWifi("api_connect", {{"ssid", ssid, FIELD_STRING}});
+    dataLogger.logWifi("api_connect", JsonObject().str("ssid", ssid));
 
     // Save first so a successful connection leads to a normal reboot path
     // and a failure can be inspected via the AP afterwards.

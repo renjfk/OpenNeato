@@ -205,20 +205,30 @@ private:
     AsyncCache<RobotPosData> robotPosSmoothCache;
     AsyncCache<UserSettingsData> userSettingsCache;
 
-    // Raw (uncached) fetch methods — enqueue the command and parse response
-    void fetchVersion(std::function<void(bool, const VersionData&)> callback);
-    void fetchCharger(std::function<void(bool, const ChargerData&)> callback);
-    void fetchBatteryAnalog(std::function<void(bool, const BatteryAnalogData&)> callback);
-    void fetchBatteryWarranty(std::function<void(bool, const BatteryWarrantyData&)> callback);
-    void fetchDigitalSensors(std::function<void(bool, const DigitalSensorData&)> callback,
-                             CommandPriority priority = PRIORITY_NORMAL);
-    void fetchMotors(std::function<void(bool, const MotorData&)> callback, CommandPriority priority = PRIORITY_NORMAL);
-    void fetchState(std::function<void(bool, const RobotState&)> callback);
-    void fetchErr(std::function<void(bool, const ErrorData&)> callback);
-    void fetchErrClear(std::function<void(bool, const ErrorData&)> callback);
-    void fetchLdsScan(std::function<void(bool, const LdsScanData&)> callback);
-    void fetchRobotPos(const char *cmd, std::function<void(bool, const RobotPosData&)> callback);
-    void fetchUserSettings(std::function<void(bool, const UserSettingsData&)> callback);
+    // Enqueue cmd and parse its response into T (uncached).
+    template<typename T>
+    void fetchParsed(const char *cmd, bool (*parse)(const String&, T&), std::function<void(bool, const T&)> callback,
+                     CommandPriority priority = PRIORITY_NORMAL) {
+        enqueue(
+                cmd,
+                [parse, callback](bool ok, const String& raw) {
+                    T data;
+                    if (ok)
+                        ok = parse(raw, data);
+                    if (callback)
+                        callback(ok, data);
+                },
+                priority);
+    }
+
+    // Cache fetch function bound to a serial command and its parser.
+    template<typename T>
+    typename AsyncCache<T>::FetchFunc fetcher(const char *cmd, bool (*parse)(const String&, T&)) {
+        return [this, cmd, parse](typename AsyncCache<T>::Callback cb) { fetchParsed(cmd, parse, cb); };
+    }
+
+    // Cache hit hook: reports cache hits to the logger with their age.
+    std::function<void(unsigned long)> cacheHit(const char *cmd);
 };
 
 #endif // NEATO_SERIAL_H

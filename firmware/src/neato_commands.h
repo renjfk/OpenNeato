@@ -94,7 +94,7 @@ struct VersionData : public JsonSerializable {
     String smartBatterySerialNumber;
     String smartBatterySoftwareVersion;
 
-    std::vector<Field> toFields() const override;
+    void writeFields(JsonObject& obj) const override;
 };
 
 struct ChargerData : public JsonSerializable {
@@ -112,7 +112,7 @@ struct ChargerData : public JsonSerializable {
     int chargerMAH = 0;
     int dischargeMAH = 0;
 
-    std::vector<Field> toFields() const override;
+    void writeFields(JsonObject& obj) const override;
 };
 
 struct BatteryAnalogData : public JsonSerializable {
@@ -121,7 +121,7 @@ struct BatteryAnalogData : public JsonSerializable {
     float batteryTemperatureC = 0.0f;
     float externalVoltageV = 0.0f;
 
-    std::vector<Field> toFields() const override;
+    void writeFields(JsonObject& obj) const override;
 };
 
 struct BatteryWarrantyData : public JsonSerializable {
@@ -129,7 +129,7 @@ struct BatteryWarrantyData : public JsonSerializable {
     int cumulativeBatteryCycles = 0;
     String validationCode;
 
-    std::vector<Field> toFields() const override;
+    void writeFields(JsonObject& obj) const override;
 };
 
 struct DigitalSensorData : public JsonSerializable {
@@ -144,7 +144,7 @@ struct DigitalSensorData : public JsonSerializable {
     bool rFrontBit = false;
     bool rLdsBit = false;
 
-    std::vector<Field> toFields() const override;
+    void writeFields(JsonObject& obj) const override;
 };
 
 struct MotorData : public JsonSerializable {
@@ -164,7 +164,7 @@ struct MotorData : public JsonSerializable {
     int sideBrushMA = 0;
     int laserRPM = 0;
 
-    std::vector<Field> toFields() const override;
+    void writeFields(JsonObject& obj) const override;
 };
 
 struct RobotState : public JsonSerializable {
@@ -176,7 +176,7 @@ struct RobotState : public JsonSerializable {
     // older firmware that reports no robot state.
     bool isIdle() const;
 
-    std::vector<Field> toFields() const override;
+    void writeFields(JsonObject& obj) const override;
 };
 
 struct ErrorData : public JsonSerializable {
@@ -186,10 +186,10 @@ struct ErrorData : public JsonSerializable {
     String errorMessage; // Full raw response (for diagnostics/logging)
     String displayMessage; // Human-readable message for UI and notifications
 
-    std::vector<Field> toFields() const override;
+    void writeFields(JsonObject& obj) const override;
 };
 
-// LDS scan - special case, does not use toFields()
+// LDS scan - array data, overrides toJson() instead of writeFields()
 struct LdsScanPoint {
     int angleDeg = 0;
     int distMM = 0;
@@ -197,13 +197,13 @@ struct LdsScanPoint {
     int errorCode = 0;
 };
 
-struct LdsScanData {
+struct LdsScanData : public JsonSerializable {
     LdsScanPoint points[360];
     float rotationSpeed = 0.0f;
     int validPoints = 0;
 
     // Custom serializer (array data doesn't map to flat fields)
-    String toJson() const;
+    String toJson() const override;
 };
 
 // Robot user settings — read via GetUserSettings, write via SetUserSettings.
@@ -226,7 +226,7 @@ struct UserSettingsData : public JsonSerializable {
     int brushChange = 2592000; // 30 days
     int dirtBin = 30; // 30 minutes
 
-    std::vector<Field> toFields() const override;
+    void writeFields(JsonObject& obj) const override;
     bool fromFields(const std::vector<Field>& fields) override;
 };
 
@@ -235,7 +235,7 @@ struct UserSettingsData : public JsonSerializable {
 struct RobotPosData : public JsonSerializable {
     String raw; // Full raw response — parse once format is known
 
-    std::vector<Field> toFields() const override;
+    void writeFields(JsonObject& obj) const override;
 };
 
 // -- Response parsers --------------------------------------------------------

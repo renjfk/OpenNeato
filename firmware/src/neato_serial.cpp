@@ -3,55 +3,33 @@
 
 // -- Lifecycle ---------------------------------------------------------------
 
-// Helper: create a cache hit lambda that fires loggerCallback with cached=true.
-// Captures `this` so it reads loggerCallback at call time (works before setLogger).
-#define CACHE_HIT(CMD)                                                                                                 \
-    [this](unsigned long ageMs) {                                                                                      \
-        if (loggerCallback)                                                                                            \
-            loggerCallback(CMD, CMD_SUCCESS, 0, "", 0, 0, ageMs);                                                      \
-    }
+#define SERIAL_CACHE(TTL, CMD, PARSE) TTL, fetcher(CMD, PARSE), cacheHit(CMD)
 
 NeatoSerial::NeatoSerial() :
-    LoopTask(0), versionCache(
-                         CACHE_TTL_VERSION, [this](AsyncCache<VersionData>::Callback cb) { fetchVersion(cb); },
-                         CACHE_HIT(CMD_GET_VERSION)),
-    chargerCache(
-            CACHE_TTL_CHARGER, [this](AsyncCache<ChargerData>::Callback cb) { fetchCharger(cb); },
-            CACHE_HIT(CMD_GET_CHARGER)),
-    analogCache(
-            CACHE_TTL_SENSORS, [this](AsyncCache<BatteryAnalogData>::Callback cb) { fetchBatteryAnalog(cb); },
-            CACHE_HIT(CMD_GET_ANALOG_SENSORS)),
-    warrantyCache(
-            CACHE_TTL_VERSION, [this](AsyncCache<BatteryWarrantyData>::Callback cb) { fetchBatteryWarranty(cb); },
-            CACHE_HIT(CMD_GET_WARRANTY)),
-    digitalCache(
-            CACHE_TTL_SENSORS, [this](AsyncCache<DigitalSensorData>::Callback cb) { fetchDigitalSensors(cb); },
-            CACHE_HIT(CMD_GET_DIGITAL_SENSORS)),
-    motorCache(
-            CACHE_TTL_SENSORS, [this](AsyncCache<MotorData>::Callback cb) { fetchMotors(cb); },
-            CACHE_HIT(CMD_GET_MOTORS)),
-    stateCache(
-            CACHE_TTL_STATE, [this](AsyncCache<RobotState>::Callback cb) { fetchState(cb); }, CACHE_HIT(CMD_GET_STATE)),
-    errCache(
-            CACHE_TTL_STATE, [this](AsyncCache<ErrorData>::Callback cb) { fetchErr(cb); }, CACHE_HIT(CMD_GET_ERR)),
-    ldsCache(
-            CACHE_TTL_LDS, [this](AsyncCache<LdsScanData>::Callback cb) { fetchLdsScan(cb); },
-            CACHE_HIT(CMD_GET_LDS_SCAN)),
-    robotPosRawCache(
-            CACHE_TTL_SENSORS,
-            [this](AsyncCache<RobotPosData>::Callback cb) { fetchRobotPos(CMD_GET_ROBOT_POS_RAW, cb); },
-            CACHE_HIT(CMD_GET_ROBOT_POS_RAW)),
-    robotPosSmoothCache(
-            CACHE_TTL_SENSORS,
-            [this](AsyncCache<RobotPosData>::Callback cb) { fetchRobotPos(CMD_GET_ROBOT_POS_SMOOTH, cb); },
-            CACHE_HIT(CMD_GET_ROBOT_POS_SMOOTH)),
-    userSettingsCache(
-            CACHE_TTL_VERSION, [this](AsyncCache<UserSettingsData>::Callback cb) { fetchUserSettings(cb); },
-            CACHE_HIT(CMD_GET_USER_SETTINGS)) {
+    LoopTask(0), versionCache(SERIAL_CACHE(CACHE_TTL_VERSION, CMD_GET_VERSION, parseVersionData)),
+    chargerCache(SERIAL_CACHE(CACHE_TTL_CHARGER, CMD_GET_CHARGER, parseChargerData)),
+    analogCache(SERIAL_CACHE(CACHE_TTL_SENSORS, CMD_GET_ANALOG_SENSORS, parseBatteryAnalogData)),
+    warrantyCache(SERIAL_CACHE(CACHE_TTL_VERSION, CMD_GET_WARRANTY, parseBatteryWarrantyData)),
+    digitalCache(SERIAL_CACHE(CACHE_TTL_SENSORS, CMD_GET_DIGITAL_SENSORS, parseDigitalSensorData)),
+    motorCache(SERIAL_CACHE(CACHE_TTL_SENSORS, CMD_GET_MOTORS, parseMotorData)),
+    stateCache(SERIAL_CACHE(CACHE_TTL_STATE, CMD_GET_STATE, parseRobotState)),
+    errCache(SERIAL_CACHE(CACHE_TTL_STATE, CMD_GET_ERR, parseErrorData)),
+    ldsCache(SERIAL_CACHE(CACHE_TTL_LDS, CMD_GET_LDS_SCAN, parseLdsScanData)),
+    robotPosRawCache(SERIAL_CACHE(CACHE_TTL_SENSORS, CMD_GET_ROBOT_POS_RAW, parseRobotPosData)),
+    robotPosSmoothCache(SERIAL_CACHE(CACHE_TTL_SENSORS, CMD_GET_ROBOT_POS_SMOOTH, parseRobotPosData)),
+    userSettingsCache(SERIAL_CACHE(CACHE_TTL_VERSION, CMD_GET_USER_SETTINGS, parseUserSettingsData)) {
     TaskRegistry::add(this);
 }
 
-#undef CACHE_HIT
+#undef SERIAL_CACHE
+
+// Reads loggerCallback at call time, so it works before setLogger() is called.
+std::function<void(unsigned long)> NeatoSerial::cacheHit(const char *cmd) {
+    return [this, cmd](unsigned long ageMs) {
+        if (loggerCallback)
+            loggerCallback(cmd, CMD_SUCCESS, 0, "", 0, 0, ageMs);
+    };
+}
 
 void NeatoSerial::begin(int txPin, int rxPin) {
     uart.setRxBufferSize(NEATO_UART_RX_BUFFER);
@@ -326,7 +304,7 @@ void NeatoSerial::getDigitalSensors(std::function<void(bool, const DigitalSensor
     if (priority == PRIORITY_NORMAL) {
         digitalCache.get(callback);
     } else {
-        fetchDigitalSensors(callback, priority);
+        fetchParsed(CMD_GET_DIGITAL_SENSORS, parseDigitalSensorData, callback, priority);
     }
 }
 
@@ -340,7 +318,7 @@ void NeatoSerial::getMotors(std::function<void(bool, const MotorData&)> callback
     if (priority == PRIORITY_NORMAL) {
         motorCache.get(callback);
     } else {
-        fetchMotors(callback, priority);
+        fetchParsed(CMD_GET_MOTORS, parseMotorData, callback, priority);
     }
 }
 
@@ -370,7 +348,7 @@ void NeatoSerial::getErr(std::function<void(bool, const ErrorData&)> callback) {
 
 void NeatoSerial::getErrClear(std::function<void(bool, const ErrorData&)> callback) {
     // getErrClear is never cached — it clears the error and always needs a fresh fetch
-    fetchErrClear(callback);
+    fetchParsed(CMD_GET_ERR_CLEAR, parseErrorData, callback);
 }
 
 void NeatoSerial::getLdsScan(std::function<void(bool, const LdsScanData&)> callback) {
@@ -379,135 +357,6 @@ void NeatoSerial::getLdsScan(std::function<void(bool, const LdsScanData&)> callb
 
 void NeatoSerial::getRobotPos(bool smooth, std::function<void(bool, const RobotPosData&)> callback) {
     (smooth ? robotPosSmoothCache : robotPosRawCache).get(callback);
-}
-
-// -- Raw fetch methods (enqueue serial command, parse response) ---------------
-
-void NeatoSerial::fetchVersion(std::function<void(bool, const VersionData&)> callback) {
-    enqueue(CMD_GET_VERSION, [callback](bool ok, const String& raw) {
-        VersionData data;
-        if (ok)
-            ok = parseVersionData(raw, data);
-        if (callback)
-            callback(ok, data);
-    });
-}
-
-void NeatoSerial::fetchCharger(std::function<void(bool, const ChargerData&)> callback) {
-    enqueue(CMD_GET_CHARGER, [callback](bool ok, const String& raw) {
-        ChargerData data;
-        if (ok)
-            ok = parseChargerData(raw, data);
-        if (callback)
-            callback(ok, data);
-    });
-}
-
-void NeatoSerial::fetchBatteryAnalog(std::function<void(bool, const BatteryAnalogData&)> callback) {
-    enqueue(CMD_GET_ANALOG_SENSORS, [callback](bool ok, const String& raw) {
-        BatteryAnalogData data;
-        if (ok)
-            ok = parseBatteryAnalogData(raw, data);
-        if (callback)
-            callback(ok, data);
-    });
-}
-
-void NeatoSerial::fetchBatteryWarranty(std::function<void(bool, const BatteryWarrantyData&)> callback) {
-    enqueue(CMD_GET_WARRANTY, [callback](bool ok, const String& raw) {
-        BatteryWarrantyData data;
-        if (ok)
-            ok = parseBatteryWarrantyData(raw, data);
-        if (callback)
-            callback(ok, data);
-    });
-}
-
-void NeatoSerial::fetchDigitalSensors(std::function<void(bool, const DigitalSensorData&)> callback,
-                                      CommandPriority priority) {
-    enqueue(
-            CMD_GET_DIGITAL_SENSORS,
-            [callback](bool ok, const String& raw) {
-                DigitalSensorData data;
-                if (ok)
-                    ok = parseDigitalSensorData(raw, data);
-                if (callback)
-                    callback(ok, data);
-            },
-            priority);
-}
-
-void NeatoSerial::fetchMotors(std::function<void(bool, const MotorData&)> callback, CommandPriority priority) {
-    enqueue(
-            CMD_GET_MOTORS,
-            [callback](bool ok, const String& raw) {
-                MotorData data;
-                if (ok)
-                    ok = parseMotorData(raw, data);
-                if (callback)
-                    callback(ok, data);
-            },
-            priority);
-}
-
-void NeatoSerial::fetchState(std::function<void(bool, const RobotState&)> callback) {
-    enqueue(CMD_GET_STATE, [callback](bool ok, const String& raw) {
-        RobotState data;
-        if (ok)
-            ok = parseRobotState(raw, data);
-        if (callback)
-            callback(ok, data);
-    });
-}
-
-void NeatoSerial::fetchErr(std::function<void(bool, const ErrorData&)> callback) {
-    enqueue(CMD_GET_ERR, [callback](bool ok, const String& raw) {
-        ErrorData data;
-        if (ok)
-            ok = parseErrorData(raw, data);
-        if (callback)
-            callback(ok, data);
-    });
-}
-
-void NeatoSerial::fetchErrClear(std::function<void(bool, const ErrorData&)> callback) {
-    enqueue(CMD_GET_ERR_CLEAR, [callback](bool ok, const String& raw) {
-        ErrorData data;
-        if (ok)
-            ok = parseErrorData(raw, data);
-        if (callback)
-            callback(ok, data);
-    });
-}
-
-void NeatoSerial::fetchLdsScan(std::function<void(bool, const LdsScanData&)> callback) {
-    enqueue(CMD_GET_LDS_SCAN, [callback](bool ok, const String& raw) {
-        LdsScanData data;
-        if (ok)
-            ok = parseLdsScanData(raw, data);
-        if (callback)
-            callback(ok, data);
-    });
-}
-
-void NeatoSerial::fetchRobotPos(const char *cmd, std::function<void(bool, const RobotPosData&)> callback) {
-    enqueue(cmd, [callback](bool ok, const String& raw) {
-        RobotPosData data;
-        if (ok)
-            ok = parseRobotPosData(raw, data);
-        if (callback)
-            callback(ok, data);
-    });
-}
-
-void NeatoSerial::fetchUserSettings(std::function<void(bool, const UserSettingsData&)> callback) {
-    enqueue(CMD_GET_USER_SETTINGS, [callback](bool ok, const String& raw) {
-        UserSettingsData data;
-        if (ok)
-            ok = parseUserSettingsData(raw, data);
-        if (callback)
-            callback(ok, data);
-    });
 }
 
 // -- Cache invalidation ------------------------------------------------------

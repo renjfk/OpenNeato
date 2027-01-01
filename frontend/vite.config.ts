@@ -6,7 +6,7 @@ export default defineConfig(async ({ command, mode }) => {
     const isDemo = mode === "demo";
     const serverHost = "0.0.0.0";
     const serverPort = 5173;
-    const mockApiPlugin = isDev ? (await import("./mock/server.js")).mockApiPlugin : null;
+    const mockApiPlugin = isDev ? (await import("./mock/server.ts")).mockApiPlugin : null;
     return {
         plugins: [preact(), ...(mockApiPlugin ? [mockApiPlugin()] : [])],
         define: {

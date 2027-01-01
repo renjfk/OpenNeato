@@ -1,20 +1,30 @@
 // Mock API server for Neato web UI development.
-// Runs as a Vite plugin and delegates route behavior to shared-api.js so the
+// Runs as a Vite plugin and delegates route behavior to shared-api.ts so the
 // Cloudflare demo Worker and local dev server stay aligned.
 
 import { execSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createMockApi } from "./shared-api.js";
-import { createScenarioState, scenarioFromRequest } from "./shared-state.js";
-import { DEFAULT_MOCK_VERSION, mockVersionFromHash } from "./shared-version.js";
+import type { Logger, Plugin } from "vite";
+import type { LidarScan } from "../src/types.generated.ts";
+import lidarScan1 from "./lidar-scan1.json" with { type: "json" };
+import lidarScan2 from "./lidar-scan2.json" with { type: "json" };
+import lidarScan3 from "./lidar-scan3.json" with { type: "json" };
+import lidarScan4 from "./lidar-scan4.json" with { type: "json" };
+import lidarScan5 from "./lidar-scan5.json" with { type: "json" };
+import lidarScan6 from "./lidar-scan6.json" with { type: "json" };
+import { createMockApi, parsePose } from "./shared-api.ts";
+import type { MockContext, MockRequest, MockResponse } from "./shared-api.ts";
+import { createScenarioState, scenarioFromRequest } from "./shared-state.ts";
+import { DEFAULT_MOCK_VERSION, mockVersionFromHash } from "./shared-version.ts";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const mockSourceFiles = new Set([join(__dirname, "shared-api.js"), join(__dirname, "shared-state.js")]);
+const mockSourceFiles = new Set([join(__dirname, "shared-api.ts"), join(__dirname, "shared-state.ts")]);
 
-const rand = (min, max) => Math.floor(Math.random() * (max - min + 1)) + min;
+const rand = (min: number, max: number) => Math.floor(Math.random() * (max - min + 1)) + min;
 
 const getVersion = () => {
     try {
@@ -25,47 +35,47 @@ const getVersion = () => {
     }
 };
 
-const sendResponse = (res, response) => {
-    const headers = { ...response.headers };
-    if (response.body !== undefined && !headers["Content-Length"]) {
+const sendResponse = (res: ServerResponse, response: MockResponse) => {
+    const headers: Record<string, string | number> = { ...response.headers };
+    if (!headers["Content-Length"]) {
         headers["Content-Length"] = Buffer.byteLength(response.body);
     }
     res.writeHead(response.status, headers);
-    res.end(response.body ?? "");
+    res.end(response.body);
 };
 
 // Request logging - captures original writeHead to log via Vite's logger.
-let viteLogger = null;
+let viteLogger: Logger | null = null;
 
-const logRequest = (req, res) => {
-    if (!viteLogger) return;
+const logRequest = (req: IncomingMessage, res: ServerResponse) => {
+    const logger = viteLogger;
+    if (!logger) return;
     const start = Date.now();
-    const origWriteHead = res.writeHead.bind(res);
-    res.writeHead = (status, ...args) => {
-        const ms = Date.now() - start;
-        const msg = `${req.method} ${req.url} \x1b[90m${status} ${ms}ms\x1b[0m`;
-        if (status >= 500) viteLogger.error(msg, { timestamp: true });
-        else if (status >= 400) viteLogger.warn(msg, { timestamp: true });
-        else viteLogger.info(msg, { timestamp: true });
-        return origWriteHead(status, ...args);
-    };
+    // "finish" fires once the response is sent; destroyed (offline scenario) requests never log, as before.
+    res.on("finish", () => {
+        const status = res.statusCode;
+        const msg = `${req.method} ${req.url} \x1b[90m${status} ${Date.now() - start}ms\x1b[0m`;
+        if (status >= 500) logger.error(msg, { timestamp: true });
+        else if (status >= 400) logger.warn(msg, { timestamp: true });
+        else logger.info(msg, { timestamp: true });
+    });
 };
 
-const readBodyBytes = (req) =>
-    new Promise((resolve) => {
-        const chunks = [];
-        req.on("data", (chunk) => chunks.push(chunk));
+const readBodyBytes = (req: IncomingMessage) =>
+    new Promise<Buffer>((resolve) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (chunk: Buffer) => chunks.push(chunk));
         req.on("end", () => resolve(Buffer.concat(chunks)));
     });
 
-const createRequestAdapter = (req, parsed) => {
-    let cachedBody = null;
+const createRequestAdapter = (req: IncomingMessage, parsed: URL): MockRequest => {
+    let cachedBody: Buffer | null = null;
     const bytes = async () => {
         cachedBody ??= await readBodyBytes(req);
         return cachedBody;
     };
     return {
-        method: req.method,
+        method: req.method ?? "GET",
         path: parsed.pathname,
         query: Object.fromEntries(parsed.searchParams),
         bytes,
@@ -75,13 +85,11 @@ const createRequestAdapter = (req, parsed) => {
 
 // Select scenarios with ?scenario=err|fa. The page stores it in a cookie so
 // subsequent SPA API calls keep using the selected mock state.
-let initializedScenario = null;
+let initializedScenario: string | null = null;
 let bootTime = Date.now();
 
-const lidarScans = readdirSync(__dirname)
-    .filter((f) => f.startsWith("lidar-scan") && f.endsWith(".json"))
-    .sort()
-    .map((f) => JSON.parse(readFileSync(join(__dirname, f), "utf8")));
+// Typed JSON imports: tsc checks every fixture against the LidarScan schema from openapi.yaml.
+const lidarScans: LidarScan[] = [lidarScan1, lidarScan2, lidarScan3, lidarScan4, lidarScan5, lidarScan6];
 let lidarScanIndex = 0;
 
 const getLidarScan = () => {
@@ -91,7 +99,7 @@ const getLidarScan = () => {
 };
 
 const loadHistorySessions = () => {
-    const sessions = new Map();
+    const sessions = new Map<string, string[]>();
 
     for (const f of readdirSync(__dirname)
         .filter((n) => n.startsWith("mapdata-") && n.endsWith(".jsonl"))
@@ -106,9 +114,8 @@ const loadHistorySessions = () => {
     return sessions;
 };
 
-const context = {
-    state: {},
-    faults: {},
+const context: MockContext = {
+    ...createScenarioState("ok"),
     historySessions: loadHistorySessions(),
     rand,
     getVersion,
@@ -120,10 +127,10 @@ const context = {
         }, 2000);
     },
     shutdown: () => setTimeout(() => process.exit(0), 500),
-    md5Hex: (bytes) => createHash("md5").update(Buffer.from(bytes)).digest("hex"),
+    md5Hex: (bytes: Uint8Array) => createHash("md5").update(Buffer.from(bytes)).digest("hex"),
 };
 
-const initScenario = (scenario) => {
+const initScenario = (scenario: string) => {
     if (scenario === initializedScenario) return;
     const scenarioState = createScenarioState(scenario);
     context.state = scenarioState.state;
@@ -142,7 +149,7 @@ const recordingFile = [...context.historySessions.entries()].find(
 if (recordingFile) {
     const [recordingName, recordingLines] = recordingFile;
     const lastPose = [...recordingLines].reverse().find((line) => line.includes('"x":'));
-    const pos = lastPose ? JSON.parse(lastPose) : { x: 0, y: 0, t: 0, ts: 7244 };
+    const pos = parsePose(lastPose) ?? { x: 0, y: 0, t: 0, ts: 7244 };
     let simX = pos.x;
     let simY = pos.y;
     let simT = pos.t;
@@ -158,6 +165,7 @@ if (recordingFile) {
         simY -= Math.sin(rad) * step;
         simTs += 2.0 + Math.random() * 0.3;
         const lines = context.historySessions.get(recordingName);
+        if (!lines) return;
         if (lines.length > 1) lines.splice(1, 1);
         lines.push(`{"x":${simX.toFixed(3)},"y":${simY.toFixed(3)},"t":${simT.toFixed(1)},"ts":${simTs.toFixed(1)}}`);
     }, 2000);
@@ -165,38 +173,38 @@ if (recordingFile) {
 
 const api = createMockApi(context);
 
-const handleRequest = async (req, res) => {
-    const parsed = new URL(req.url, "http://localhost");
+const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<boolean> => {
+    const parsed = new URL(req.url ?? "/", "http://localhost");
     initScenario(scenarioFromRequest(parsed.searchParams, req.headers.cookie));
     const response = await api.handle(createRequestAdapter(req, parsed));
     if (response === false) return false;
-    if (response.offline) {
+    if ("offline" in response) {
         req.destroy();
-        return;
+        return true;
     }
     sendResponse(res, response);
+    return true;
 };
 
-function mockApiPlugin() {
+function mockApiPlugin(): Plugin {
     return {
         name: "mock-api",
         configureServer(server) {
             viteLogger = server.config.logger;
-            server.watcher.on("change", (file) => {
+            server.watcher.on("change", (file: string) => {
                 if (!mockSourceFiles.has(file)) return;
                 viteLogger?.info(`mock source changed, restarting dev server: ${file}`, { timestamp: true });
-                if (typeof server.restart === "function") {
-                    void server.restart();
-                }
+                void server.restart();
             });
             server.middlewares.use(async (req, res, next) => {
-                if (!req.url.startsWith("/api") && !req.url.startsWith("/repos")) return next();
+                const url = req.url ?? "";
+                if (!url.startsWith("/api") && !url.startsWith("/repos")) return next();
 
                 logRequest(req, res);
-                await new Promise((resolve) => setTimeout(resolve, rand(50, 200)));
+                await new Promise<void>((resolve) => setTimeout(resolve, rand(50, 200)));
 
                 const handled = await handleRequest(req, res);
-                if (handled === false) next();
+                if (!handled) next();
             });
         },
     };

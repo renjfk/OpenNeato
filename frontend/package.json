@@ -6,15 +6,16 @@
   "scripts": {
     "dev": "npm run gen:types && vite",
     "gen:types": "openapi-typescript --root-types --root-types-no-schema-prefix --output src/types.generated.ts api/openapi.yaml",
-    "build:demo": "node scripts/write_demo_build_info.js && npm run check && jscpd src/ && npm run gen:types && node scripts/check_api_paths.js && tsc --noEmit && vite build --mode demo",
-    "build": "npm run check && jscpd src/ && npm run gen:types && node scripts/check_api_paths.js && tsc --noEmit && vite build && node scripts/embed_frontend.js",
+    "build:demo": "node scripts/write_demo_build_info.ts && npm run check && jscpd src/ && npm run gen:types && node scripts/check_api_paths.ts && npm run typecheck && vite build --mode demo",
+    "build": "npm run check && jscpd src/ && npm run gen:types && node scripts/check_api_paths.ts && npm run typecheck && vite build && node scripts/embed_frontend.ts",
     "preview": "vite preview",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.node.json",
     "check": "npm run format:check && npm run lint && npm run i18n:check && npm run i18n:plugin:test",
     "dupes": "jscpd src/",
-    "format": "oxfmt --write \"src/**\" \"!src/types.generated.ts\" \"mock/*.js\" \"scripts/**\" vite.config.ts tsconfig.json package.json .oxfmtrc.json .oxlintrc.json",
-    "format:check": "oxfmt --check \"src/**\" \"!src/types.generated.ts\" \"mock/*.js\" \"scripts/**\" vite.config.ts tsconfig.json package.json .oxfmtrc.json .oxlintrc.json",
+    "format": "oxfmt --write \"src/**\" \"!src/types.generated.ts\" \"mock/*.ts\" \"scripts/**\" vite.config.ts tsconfig.json tsconfig.node.json package.json .oxfmtrc.json .oxlintrc.json",
+    "format:check": "oxfmt --check \"src/**\" \"!src/types.generated.ts\" \"mock/*.ts\" \"scripts/**\" vite.config.ts tsconfig.json tsconfig.node.json package.json .oxfmtrc.json .oxlintrc.json",
     "i18n:check": "oxlint src/i18n/index.tsx --ignore-pattern src/types.generated.ts",
-    "i18n:plugin:test": "node --test --experimental-test-coverage --test-coverage-include=scripts/oxlint_i18n_plugin.js --test-coverage-lines=100 --test-coverage-branches=100 --test-coverage-functions=100 scripts/oxlint_i18n_plugin.test.js",
+    "i18n:plugin:test": "node --test --experimental-test-coverage --test-coverage-include=scripts/oxlint_i18n_plugin.ts --test-coverage-lines=100 --test-coverage-branches=100 --test-coverage-functions=100 scripts/oxlint_i18n_plugin.test.ts",
     "lint": "oxlint src mock scripts vite.config.ts --ignore-pattern src/types.generated.ts",
     "lint:fix": "oxlint --fix src mock scripts vite.config.ts --ignore-pattern src/types.generated.ts",
     "fix": "npm run format && npm run lint:fix"
@@ -24,6 +25,7 @@
   },
   "devDependencies": {
     "@preact/preset-vite": "2.10.6",
+    "@types/node": "24.19.4",
     "jscpd": "5.0.14",
     "openapi-typescript": "7.13.0",
     "oxfmt": "0.63.0",
@@ -32,5 +34,8 @@
     "vite": "8.2.1",
     "wrangler": "4.120.1",
     "yaml": "2.9.0"
+  },
+  "engines": {
+    "node": ">=22.18.0"
   }
 }

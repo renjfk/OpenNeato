@@ -1,5 +1,5 @@
 name = "openneato-demo"
-main = "mock/worker.js"
+main = "mock/worker.ts"
 compatibility_date = "2026-05-17"
 compatibility_flags = ["nodejs_compat"]
 

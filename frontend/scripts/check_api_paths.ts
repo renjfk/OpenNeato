@@ -6,7 +6,7 @@
 // Routes intentionally omitted from the spec must be listed in IGNORED_PATHS
 // below.
 //
-// Usage: node frontend/scripts/check_api_paths.js
+// Usage: node frontend/scripts/check_api_paths.ts
 
 import fs from "node:fs";
 import path from "node:path";
@@ -22,21 +22,25 @@ const yamlPath = path.join(__dirname, "..", "api", "openapi.yaml");
 // passthroughs that shouldn't be advertised as a stable API).
 const IGNORED_PATHS = new Set(["/api/serial"]);
 
-function extractFirmwarePaths() {
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+    typeof value === "object" && value !== null && !Array.isArray(value);
+
+function extractFirmwarePaths(): Set<string> {
     const src = fs.readFileSync(cppPath, "utf8");
     const re = /(?:registerGetRoute|registerPostRoute|loggedRoute|loggedBodyRoute|server\.on)\s*\(\s*"(\/api\/[^"]+)"/g;
-    const paths = new Set();
+    const paths = new Set<string>();
     for (const match of src.matchAll(re)) {
         if (!IGNORED_PATHS.has(match[1])) paths.add(match[1]);
     }
     return paths;
 }
 
-function extractSpecPaths() {
+function extractSpecPaths(): Set<string> {
     const src = fs.readFileSync(yamlPath, "utf8");
-    const doc = YAML.parse(src);
-    const paths = new Set();
-    for (const p of Object.keys(doc.paths || {})) {
+    const doc: unknown = YAML.parse(src);
+    const specPaths = isRecord(doc) && isRecord(doc.paths) ? doc.paths : {};
+    const paths = new Set<string>();
+    for (const p of Object.keys(specPaths)) {
         // OpenAPI paths use {param} placeholders; firmware paths don't (the
         // handler resolves the trailing segment from request->url()). Compare
         // by the leading static prefix.

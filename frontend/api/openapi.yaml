@@ -1170,7 +1170,8 @@ components:
           enum:
             - error
             - warning
-          description: '"error" for codes 243+, "warning" for codes 201-242'
+            - ''
+          description: '"error" for codes 243+, "warning" for codes 201-242, empty when hasError is false'
         errorCode:
           type: number
           description: Numeric error/warning code (200 = no error)

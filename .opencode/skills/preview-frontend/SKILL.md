@@ -39,7 +39,7 @@ first, so give a demo fixture a recent timestamp to put it on top.
 
 - Restart the dev server after adding or editing fixtures; they are cached at
   startup.
-- Keep `SCENARIO` in `frontend/mock/server.js` at `"ok"` before committing.
+- Keep `SCENARIO` in `frontend/mock/server.ts` at `"ok"` before committing.
 - Do not commit throwaway fixtures or mock-only changes. For previews, work in a
   temporary worktree (`tools.opencode.worktree_create`, then
   `tools.opencode.session_move`).

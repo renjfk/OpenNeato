@@ -1,9 +1,126 @@
+import type {
+    BatteryAnalogData,
+    BatteryWarrantyData,
+    ChargerData,
+    Error as ApiError,
+    ErrorData,
+    FirmwareVersion,
+    HistoryFileInfo,
+    LidarScan,
+    LogFileInfo,
+    ManualStatus,
+    MapSession,
+    MapSummary,
+    MotorData,
+    Ok,
+    ScheduleNextData,
+    ScheduleTime,
+    SettingsData,
+    StateData,
+    SystemData,
+    UserSettingsData,
+    VersionData,
+    WiFiScanResult,
+    WiFiStatus,
+} from "../src/types.generated.ts";
+import type { MockFaults, MockState } from "./shared-state.ts";
+
+// Transport-neutral request/response shapes shared by the Vite dev server and the Cloudflare Worker.
+interface MockRequest {
+    method: string;
+    path: string;
+    query: Record<string, string>;
+    bytes: () => Promise<Uint8Array>;
+    text: () => Promise<string>;
+}
+
+interface MockResponse {
+    status: number;
+    headers: Record<string, string>;
+    body: string;
+}
+
+interface OfflineResponse {
+    offline: true;
+}
+
+// false means "not a mock route" so the host can fall through to its next handler.
+type MockResult = MockResponse | OfflineResponse | false;
+
+type RandFn = (min: number, max: number) => number;
+type SleepFn = (ms: number) => Promise<void>;
+
+interface MockContext {
+    state: MockState;
+    faults: MockFaults;
+    historySessions: Map<string, string[]>;
+    rand?: RandFn;
+    sleep?: SleepFn;
+    getVersion: () => string | Promise<string>;
+    getBootTime: () => number;
+    getLidarScan?: () => LidarScan;
+    reboot?: () => void;
+    shutdown?: () => void;
+    md5Hex?: (bytes: Uint8Array) => string | Promise<string>;
+}
+
+// Firmware schedule slots are indexed Monday-first (sched0* = Monday).
+const WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"] as const;
+const SCHEDULE_DAYS = [0, 1, 2, 3, 4, 5, 6] as const;
+
+type BooleanUserSetting = {
+    [K in keyof UserSettingsData]: UserSettingsData[K] extends boolean ? K : never;
+}[keyof UserSettingsData];
+type NumericUserSetting = Exclude<keyof UserSettingsData, BooleanUserSetting>;
+
+// Serial SetUserSettings keys accepted by POST /api/user-settings, split by value type.
+const BOOLEAN_USER_SETTINGS = new Map<string, BooleanUserSetting>([
+    ["ButtonClick", "buttonClick"],
+    ["Melodies", "melodies"],
+    ["Warnings", "warnings"],
+    ["EcoMode", "ecoMode"],
+    ["IntenseClean", "intenseClean"],
+    ["BinFullDetect", "binFullDetect"],
+    ["WallEnable", "wallEnable"],
+    ["WiFi", "wifi"],
+    ["StealthLED", "stealthLed"],
+]);
+
+const NUMERIC_USER_SETTINGS = new Map<string, NumericUserSetting>([
+    ["FilterChange", "filterChange"],
+    ["BrushChange", "brushChange"],
+    ["DirtBin", "dirtBin"],
+]);
+
+interface LocalTime {
+    localTime: string;
+    isDst: boolean;
+}
+
+interface UploadError {
+    error: string;
+    status: number;
+}
+
+interface UploadedSession {
+    filename: string;
+    lines: string[];
+}
+
+// Robot pose record from a history session (.jsonl line).
+interface Pose {
+    x: number;
+    y: number;
+    t: number;
+    ts: number;
+}
+
 const textEncoder = new TextEncoder();
 
-const defaultRand = (min, max) => Math.floor(Math.random() * (max - min + 1)) + min;
-const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const defaultRand: RandFn = (min, max) => Math.floor(Math.random() * (max - min + 1)) + min;
+const defaultSleep: SleepFn = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-const TZ_TO_IANA = {
+const TZ_TO_IANA: Record<string, string> = {
     UTC0: "UTC",
     HST10: "Pacific/Honolulu",
     "AKST9AKDT,M3.2.0,M11.1.0": "America/Anchorage",
@@ -22,7 +139,7 @@ const TZ_TO_IANA = {
     "NZST-12NZDT,M9.5.0,M4.1.0/3": "Pacific/Auckland",
 };
 
-function getZonedDateTimeParts(date, timeZone) {
+function getZonedDateTimeParts(date: Date, timeZone: string): Record<string, string> {
     const formatter = new Intl.DateTimeFormat("en-US", {
         timeZone,
         weekday: "short",
@@ -43,7 +160,7 @@ function getZonedDateTimeParts(date, timeZone) {
     );
 }
 
-function getTimeZoneOffsetMinutes(date, timeZone) {
+function getTimeZoneOffsetMinutes(date: Date, timeZone: string): number {
     const parts = getZonedDateTimeParts(date, timeZone);
     const utcMillis = Date.UTC(
         Number.parseInt(parts.year, 10),
@@ -56,12 +173,12 @@ function getTimeZoneOffsetMinutes(date, timeZone) {
     return Math.round((utcMillis - date.getTime()) / 60000);
 }
 
-function buildLocalTime(tz) {
+function buildLocalTime(tz: string): LocalTime {
     const now = new Date();
     const timeZone = TZ_TO_IANA[tz];
     if (!timeZone) {
         const days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-        const pad = (number) => number.toString().padStart(2, "0");
+        const pad = (number: number) => number.toString().padStart(2, "0");
         return {
             localTime: `${days[now.getDay()]} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`,
             isDst: now.getTimezoneOffset() !== new Date(now.getFullYear(), 0, 1).getTimezoneOffset(),
@@ -80,21 +197,76 @@ function buildLocalTime(tz) {
     };
 }
 
-const jsonResponse = (data, status = 200) => ({
+const jsonResponse = <T>(data: T, status = 200): MockResponse => ({
     status,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(data),
 });
 
-const textResponse = (body, status = 200, headers = {}) => ({ status, headers, body });
-const okResponse = () => jsonResponse({ ok: true });
-const errorResponse = (message, status = 500) => jsonResponse({ error: message }, status);
+const textResponse = (body: string, status = 200, headers: Record<string, string> = {}): MockResponse => ({
+    status,
+    headers,
+    body,
+});
+const okResponse = () => jsonResponse<Ok>({ ok: true });
+const errorResponse = (message: string, status = 500) => jsonResponse<ApiError>({ error: message }, status);
 
-const byteLength = (value) => textEncoder.encode(value).length;
-const vBattFromFuel = (fuel) => Number((12.0 + (fuel / 100) * 4.6).toFixed(2));
-const isSafeFilename = (name) => /^[A-Za-z0-9._-]+$/.test(name) && !name.includes("..");
+// JSON.parse yields `any`; parse into `unknown` and narrow with these guards instead of asserting a type.
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+    typeof value === "object" && value !== null && !Array.isArray(value);
 
-const mockLogs = [
+const hasNumbers = (record: Record<string, unknown>, keys: string[]) =>
+    keys.every((key) => typeof record[key] === "number");
+
+const isMapSession = (value: unknown): value is MapSession =>
+    isRecord(value) &&
+    value.type === "session" &&
+    typeof value.mode === "string" &&
+    hasNumbers(value, ["time", "battery"]);
+
+const isMapSummary = (value: unknown): value is MapSummary =>
+    isRecord(value) &&
+    value.type === "summary" &&
+    typeof value.mode === "string" &&
+    hasNumbers(value, [
+        "time",
+        "duration",
+        "recharges",
+        "snapshots",
+        "distanceTraveled",
+        "maxDistFromOrigin",
+        "totalRotation",
+        "areaCovered",
+        "errorsDuringClean",
+    ]);
+
+const isPose = (value: unknown): value is Pose => isRecord(value) && hasNumbers(value, ["x", "y", "t", "ts"]);
+
+const parseJson = (text: string): unknown => {
+    try {
+        return JSON.parse(text);
+    } catch {
+        return undefined;
+    }
+};
+
+const parsePose = (line: string | undefined): Pose | null => {
+    const value = line === undefined ? undefined : parseJson(line);
+    return isPose(value) ? value : null;
+};
+
+// Keeps only patch entries that exist on target with the same primitive type, mirroring how the
+// firmware ignores unknown or mistyped settings fields.
+const matchingFields = (target: object, patch: Record<string, unknown>): Record<string, unknown> => {
+    const fieldTypes = new Map(Object.entries(target).map(([key, value]) => [key, typeof value]));
+    return Object.fromEntries(Object.entries(patch).filter(([key, value]) => fieldTypes.get(key) === typeof value));
+};
+
+const byteLength = (value: string) => textEncoder.encode(value).length;
+const vBattFromFuel = (fuel: number) => Number((12.0 + (fuel / 100) * 4.6).toFixed(2));
+const isSafeFilename = (name: string) => /^[A-Za-z0-9._-]+$/.test(name) && !name.includes("..");
+
+const mockLogs: LogFileInfo[] = [
     { name: "current.jsonl", size: 8192, compressed: false },
     { name: "1700000000.jsonl.hs", size: 4096, compressed: true },
     { name: "boot_2501.jsonl.hs", size: 1851, compressed: true },
@@ -124,8 +296,8 @@ const mockLogContent = [
     '{"t":1700000700,"typ":"event","d":{"msg":"cleaning_completed","duration":600}}',
 ].join("\n");
 
-const syntheticLidarScan = (rand) => {
-    const points = [];
+const syntheticLidarScan = (rand: RandFn): LidarScan => {
+    const points: LidarScan["points"] = [];
     for (let i = 0; i < 360; i++) {
         const rad = (i * Math.PI) / 180;
         const base = 1500 + Math.round(Math.sin(rad * 2) * 250) + rand(-40, 40);
@@ -134,7 +306,7 @@ const syntheticLidarScan = (rand) => {
     return { rotationSpeed: 5, validPoints: points.length, points };
 };
 
-const deriveStates = (state) => {
+const deriveStates = (state: MockState): void => {
     if (state.manualClean) {
         state.uiState = "UIMGR_STATE_MANUALCLEANING";
         state.robotState = "ST_C_ManualCleaning";
@@ -162,76 +334,33 @@ const deriveStates = (state) => {
     }
 };
 
-const settingsPayload = (state, includeNavMode = true) => {
-    const settings = {};
-    const keys = [
-        "tz",
-        "logLevel",
-        "apFallbackOnDisconnect",
-        "syslogEnabled",
-        "syslogIp",
-        "wifiTxPower",
-        "uartTxPin",
-        "uartRxPin",
-        "maxGpioPin",
-        "hostname",
-        ...(includeNavMode ? ["navMode"] : []),
-        "stallThreshold",
-        "brushRpm",
-        "vacuumSpeed",
-        "sideBrushPower",
-        "ntfyTopic",
-        "ntfyEnabled",
-        "ntfyOnDone",
-        "ntfyOnError",
-        "ntfyOnAlert",
-        "ntfyOnDocking",
-        "scheduleEnabled",
-        "autoRestartEnabled",
-        "autoRestartHour",
-        "autoRestartMinute",
-        "restartBeforeClean",
-    ];
-    for (const key of keys) settings[key] = state[key];
-    for (let day = 0; day < 7; day++) {
-        settings[`sched${day}Hour`] = state[`sched${day}Hour`];
-        settings[`sched${day}Min`] = state[`sched${day}Min`];
-        settings[`sched${day}On`] = state[`sched${day}On`];
-        settings[`sched${day}Slot1Hour`] = state[`sched${day}Slot1Hour`];
-        settings[`sched${day}Slot1Min`] = state[`sched${day}Slot1Min`];
-        settings[`sched${day}Slot1On`] = state[`sched${day}Slot1On`];
-    }
-    return settings;
-};
+const nextSchedule = (settings: SettingsData): ScheduleTime | null => {
+    if (!settings.scheduleEnabled) return null;
 
-const nextSchedule = (state) => {
-    if (!state.scheduleEnabled) return null;
-
-    const { localTime } = buildLocalTime(state.tz);
+    const { localTime } = buildLocalTime(settings.tz);
     const [dayName, time] = localTime.split(" ");
-    const days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-    const currentDay = days.indexOf(dayName);
+    const currentDay = WEEKDAYS.findIndex((day) => day === dayName);
     const [hour, minute] = time.split(":").map((part) => Number.parseInt(part, 10));
     const currentMinutes = hour * 60 + minute;
 
     for (let dayOffset = 0; dayOffset <= 7; dayOffset++) {
-        const day = (currentDay + dayOffset) % 7;
+        const day = SCHEDULE_DAYS[(currentDay + dayOffset) % 7];
         const slots = [
-            { hour: state[`sched${day}Hour`], minute: state[`sched${day}Min`], on: state[`sched${day}On`] },
+            { hour: settings[`sched${day}Hour`], minute: settings[`sched${day}Min`], on: settings[`sched${day}On`] },
             {
-                hour: state[`sched${day}Slot1Hour`],
-                minute: state[`sched${day}Slot1Min`],
-                on: state[`sched${day}Slot1On`],
+                hour: settings[`sched${day}Slot1Hour`],
+                minute: settings[`sched${day}Slot1Min`],
+                on: settings[`sched${day}Slot1On`],
             },
         ].sort((a, b) => a.hour * 60 + a.minute - (b.hour * 60 + b.minute));
         const slot = slots.find((item) => item.on && (dayOffset > 0 || item.hour * 60 + item.minute >= currentMinutes));
-        if (slot) return { day: days[day], dayOffset, hour: slot.hour, minute: slot.minute };
+        if (slot) return { day: WEEKDAYS[day], dayOffset, hour: slot.hour, minute: slot.minute };
     }
 
     return null;
 };
 
-const injectCorruptedPoses = (lines) => {
+const injectCorruptedPoses = (lines: string[]): string[] => {
     const corruptions = [
         '{"x":-0.798,"y":3.459,"t":100:5,"ts":8203.4}',
         '{"x":-0.785,"y":4.192,"t":100:3,"ts":8208.1}',
@@ -249,22 +378,12 @@ const injectCorruptedPoses = (lines) => {
     return result;
 };
 
-const listHistory = (historySessions, faults) => {
-    const list = [...historySessions.entries()].map(([name, lines]) => {
-        let session = null;
-        let summary = null;
-        if (lines.length > 0) {
-            try {
-                const first = JSON.parse(lines[0]);
-                if (first.type === "session") session = first;
-            } catch {}
-        }
-        if (lines.length > 1) {
-            try {
-                const last = JSON.parse(lines[lines.length - 1]);
-                if (last.type === "summary") summary = last;
-            } catch {}
-        }
+const listHistory = (historySessions: Map<string, string[]>, faults: MockFaults): MockResponse => {
+    const list: HistoryFileInfo[] = [...historySessions.entries()].map(([name, lines]) => {
+        const first = lines.length > 0 ? parseJson(lines[0]) : undefined;
+        const last = lines.length > 1 ? parseJson(lines[lines.length - 1]) : undefined;
+        const session = isMapSession(first) ? first : null;
+        const summary = isMapSummary(last) ? last : null;
         const raw = `${lines.join("\n")}\n`;
         return {
             name,
@@ -289,10 +408,10 @@ const listHistory = (historySessions, faults) => {
         );
     }
 
-    return jsonResponse(list);
+    return jsonResponse<HistoryFileInfo[]>(list);
 };
 
-const parseMultipartJsonlUpload = (bodyBytes) => {
+const parseMultipartJsonlUpload = (bodyBytes: Uint8Array): UploadError | UploadedSession => {
     const bodyStr = new TextDecoder("latin1").decode(bodyBytes);
     const nameMatch = bodyStr.match(/filename="([^"]+)"/);
     if (!nameMatch?.[1].endsWith(".jsonl") || !isSafeFilename(nameMatch[1])) {
@@ -310,21 +429,21 @@ const parseMultipartJsonlUpload = (bodyBytes) => {
         .filter((line) => line.length > 0);
     if (lines.length === 0) return { error: "Empty session file", status: 400 };
 
-    try {
-        const header = JSON.parse(lines[0]);
-        if (header.type !== "session") return { error: "First line must be a session header", status: 400 };
-        const fileEpoch = filename.replace(".jsonl", "");
-        if (header.time !== undefined && String(header.time) !== fileEpoch) {
-            return { error: "Session timestamp does not match filename", status: 400 };
-        }
-    } catch {
-        return { error: "Invalid JSON in session header", status: 400 };
+    // parseJson returns undefined only for malformed JSON (valid JSON never decodes to undefined).
+    const header = parseJson(lines[0]);
+    if (header === undefined) return { error: "Invalid JSON in session header", status: 400 };
+    if (!isRecord(header) || header.type !== "session") {
+        return { error: "First line must be a session header", status: 400 };
+    }
+    const fileEpoch = filename.replace(".jsonl", "");
+    if (header.time !== undefined && String(header.time) !== fileEpoch) {
+        return { error: "Session timestamp does not match filename", status: 400 };
     }
 
     return { filename, lines };
 };
 
-const extractFirmwarePayload = (bodyBytes) => {
+const extractFirmwarePayload = (bodyBytes: Uint8Array): Uint8Array | null => {
     const bodyStr = new TextDecoder("latin1").decode(bodyBytes);
     const headerEnd = bodyStr.indexOf("\r\n\r\n");
     const boundaryEnd = bodyStr.lastIndexOf("\r\n--");
@@ -334,14 +453,14 @@ const extractFirmwarePayload = (bodyBytes) => {
     return bodyBytes.slice(fileStart, fileEnd);
 };
 
-function createMockApi(context) {
+function createMockApi(context: MockContext) {
     const rand = context.rand ?? defaultRand;
     const sleep = context.sleep ?? defaultSleep;
 
     const getState = () => context.state;
     const getFaults = () => context.faults;
 
-    const handle = async (request) => {
+    const handle = async (request: MockRequest): Promise<MockResult> => {
         const state = getState();
         const faults = getFaults();
         const method = request.method;
@@ -351,7 +470,7 @@ function createMockApi(context) {
         if (state.offline) return { offline: true };
 
         if (method === "GET" && path === "/api/version") {
-            return jsonResponse({
+            return jsonResponse<VersionData>({
                 modelName: "BotVacD7",
                 serialNumber: "OPS01234AA,0000001,D",
                 softwareVersion: "4.5.3-142",
@@ -372,7 +491,7 @@ function createMockApi(context) {
         if (method === "GET" && path === "/api/charger") {
             if (faults.pollCharger) return errorResponse("UART timeout reading charger", 500);
             const fuel = Math.round(state.fuelPercent);
-            return jsonResponse({
+            return jsonResponse<ChargerData>({
                 fuelPercent: fuel,
                 batteryOverTemp: false,
                 chargingActive: state.chargingActive,
@@ -397,7 +516,7 @@ function createMockApi(context) {
                 : state.extPwrPresent
                   ? rand(-20, 20)
                   : -rand(80, 420);
-            return jsonResponse({
+            return jsonResponse<BatteryAnalogData>({
                 batteryVoltageV: vBattFromFuel(fuel),
                 batteryCurrentMA,
                 batteryTemperatureC: Number((24 + (state.chargingActive ? 1.8 : 0) + Math.random()).toFixed(1)),
@@ -406,7 +525,7 @@ function createMockApi(context) {
         }
 
         if (method === "GET" && path === "/api/warranty") {
-            return jsonResponse({
+            return jsonResponse<BatteryWarrantyData>({
                 cumulativeBatteryCycles: 728,
                 cumulativeCleaningTimeSeconds: 885884,
                 validationCode: "b40b2e9a",
@@ -417,7 +536,7 @@ function createMockApi(context) {
 
         if (method === "GET" && path === "/api/motors") {
             const cleaning = state.cleaning || state.spotCleaning;
-            return jsonResponse({
+            return jsonResponse<MotorData>({
                 brushRPM: cleaning ? rand(1100, 1300) : 0,
                 brushMA: cleaning ? rand(200, 400) : 0,
                 vacuumRPM: cleaning ? rand(2200, 2600) : 0,
@@ -438,12 +557,12 @@ function createMockApi(context) {
         if (method === "GET" && path === "/api/state") {
             if (faults.pollState) return errorResponse("UART timeout reading state", 500);
             deriveStates(state);
-            return jsonResponse({ uiState: state.uiState, robotState: state.robotState });
+            return jsonResponse<StateData>({ uiState: state.uiState, robotState: state.robotState });
         }
 
         if (method === "GET" && path === "/api/error") {
             if (faults.pollError) return errorResponse("UART timeout reading error", 500);
-            return jsonResponse({
+            return jsonResponse<ErrorData>({
                 hasError: state.hasError,
                 kind: state.kind,
                 errorCode: state.errorCode,
@@ -464,9 +583,9 @@ function createMockApi(context) {
                     );
                     degraded.validPoints = degraded.points.filter((point) => point.dist > 0).length;
                 }
-                return jsonResponse(degraded);
+                return jsonResponse<LidarScan>(degraded);
             }
-            return jsonResponse(scan);
+            return jsonResponse<LidarScan>(scan);
         }
 
         if (method === "POST" && path === "/api/clean") {
@@ -502,7 +621,7 @@ function createMockApi(context) {
         }
 
         if (method === "GET" && path === "/api/manual/status") {
-            return jsonResponse({
+            return jsonResponse<ManualStatus>({
                 active: state.manualClean,
                 brush: state.manualBrush,
                 vacuum: state.manualVacuum,
@@ -609,8 +728,8 @@ function createMockApi(context) {
         }
 
         if (method === "GET" && path === "/api/system") {
-            const { localTime, isDst } = buildLocalTime(state.tz);
-            return jsonResponse({
+            const { localTime, isDst } = buildLocalTime(state.settings.tz);
+            return jsonResponse<SystemData>({
                 heap: rand(160000, 200000),
                 heapTotal: 327680,
                 uptime: Date.now() - context.getBootTime(),
@@ -620,7 +739,7 @@ function createMockApi(context) {
                 ntpSynced: true,
                 time: Math.floor(Date.now() / 1000),
                 timeSource: "ntp",
-                tz: state.tz,
+                tz: state.settings.tz,
                 localTime,
                 isDst,
             });
@@ -631,13 +750,13 @@ function createMockApi(context) {
             return okResponse();
         }
 
-        if (method === "GET" && path === "/api/settings") return jsonResponse(settingsPayload(state));
+        if (method === "GET" && path === "/api/settings") return jsonResponse<SettingsData>(state.settings);
 
         if (method === "GET" && path === "/api/schedule/next") {
-            return jsonResponse({
-                enabled: state.scheduleEnabled,
+            return jsonResponse<ScheduleNextData>({
+                enabled: state.settings.scheduleEnabled,
                 skipNextClean: state.skipNextClean,
-                next: nextSchedule(state),
+                next: nextSchedule(state.settings),
             });
         }
 
@@ -658,34 +777,37 @@ function createMockApi(context) {
                 await sleep(rand(200, 400));
                 return errorResponse("NVS write failed: flash error", 500);
             }
+            let data: unknown;
             try {
-                const data = JSON.parse(await request.text());
-                await sleep(rand(300, 600));
-                const oldTx = state.uartTxPin;
-                const oldRx = state.uartRxPin;
-                const oldHostname = state.hostname;
-                Object.assign(state, data);
-                if (state.uartTxPin !== oldTx || state.uartRxPin !== oldRx || state.hostname !== oldHostname)
-                    context.reboot?.();
-                return jsonResponse(settingsPayload(state, false));
+                data = JSON.parse(await request.text());
             } catch {
                 return errorResponse("invalid JSON", 400);
             }
+            if (!isRecord(data)) return errorResponse("invalid JSON", 400);
+            await sleep(rand(300, 600));
+            const settings = state.settings;
+            const { uartTxPin: oldTx, uartRxPin: oldRx, hostname: oldHostname } = settings;
+            Object.assign(settings, matchingFields(settings, data));
+            if (settings.uartTxPin !== oldTx || settings.uartRxPin !== oldRx || settings.hostname !== oldHostname)
+                context.reboot?.();
+            // The firmware's PUT response omits navMode.
+            const { navMode: _navMode, ...saved } = settings;
+            return jsonResponse<Omit<SettingsData, "navMode">>(saved);
         }
 
         if (method === "GET" && path === "/api/wifi/status") {
             const hasCreds = !state.wifiNoCredentials;
             const apOn = !!state.wifiDisconnected || !hasCreds;
-            return jsonResponse({
+            return jsonResponse<WiFiStatus>({
                 staConnected: !state.wifiDisconnected && hasCreds,
                 ssid: hasCreds ? "HomeWiFi" : "",
                 ip: state.wifiDisconnected || !hasCreds ? "" : "192.168.1.42",
                 rssi: state.wifiDisconnected || !hasCreds ? 0 : -52,
                 apActive: apOn,
-                apSsid: apOn ? `${state.hostname}-ap` : "",
+                apSsid: apOn ? `${state.settings.hostname}-ap` : "",
                 apIp: apOn ? "192.168.4.1" : "",
                 apClients: apOn ? (hasCreds ? 1 : 0) : 0,
-                apFallbackOnDisconnect: state.apFallbackOnDisconnect,
+                apFallbackOnDisconnect: state.settings.apFallbackOnDisconnect,
                 lastError: state.wifiDisconnected && hasCreds ? "wrong password or authentication rejected" : "",
             });
         }
@@ -693,8 +815,8 @@ function createMockApi(context) {
         if (method === "GET" && path === "/api/wifi/scan") {
             await sleep(rand(800, 1500));
             if (faults.wifiScan) return errorResponse("WiFi scan failed: radio busy", 500);
-            if (faults.wifiScanEmpty) return jsonResponse({ networks: [] });
-            return jsonResponse({
+            if (faults.wifiScanEmpty) return jsonResponse<WiFiScanResult>({ networks: [] });
+            return jsonResponse<WiFiScanResult>({
                 networks: [
                     { ssid: "HomeWiFi", rssi: -52, open: false },
                     { ssid: "Neighbour-5G", rssi: -68, open: false },
@@ -729,51 +851,24 @@ function createMockApi(context) {
             return jsonResponse({ tag_name: "v1.0" });
 
         if (method === "GET" && path === "/api/user-settings") {
-            return jsonResponse({
-                buttonClick: state.buttonClick,
-                melodies: state.melodies,
-                warnings: state.warnings,
-                ecoMode: state.ecoMode,
-                intenseClean: state.intenseClean,
-                binFullDetect: state.binFullDetect,
-                wallEnable: state.wallEnable,
-                wifi: state.wifi,
-                stealthLed: state.stealthLed,
-                filterChange: state.filterChange,
-                brushChange: state.brushChange,
-                dirtBin: state.dirtBin,
-            });
+            return jsonResponse<UserSettingsData>(state.userSettings);
         }
 
         if (method === "POST" && path === "/api/user-settings") {
-            const keyMap = {
-                ButtonClick: "buttonClick",
-                Melodies: "melodies",
-                Warnings: "warnings",
-                EcoMode: "ecoMode",
-                IntenseClean: "intenseClean",
-                BinFullDetect: "binFullDetect",
-                WallEnable: "wallEnable",
-                WiFi: "wifi",
-                StealthLED: "stealthLed",
-                FilterChange: "filterChange",
-                BrushChange: "brushChange",
-                DirtBin: "dirtBin",
-            };
             const serialKey = query.key;
             const value = query.value;
             if (!serialKey || !value) return errorResponse("missing key or value", 400);
-            const stateKey = keyMap[serialKey];
-            if (!stateKey) return errorResponse("unknown key", 400);
-            state[stateKey] = ["filterChange", "brushChange", "dirtBin"].includes(stateKey)
-                ? Number.parseInt(value, 10)
-                : value.toUpperCase() === "ON";
+            const booleanKey = BOOLEAN_USER_SETTINGS.get(serialKey);
+            const numericKey = NUMERIC_USER_SETTINGS.get(serialKey);
+            if (booleanKey) state.userSettings[booleanKey] = value.toUpperCase() === "ON";
+            else if (numericKey) state.userSettings[numericKey] = Number.parseInt(value, 10);
+            else return errorResponse("unknown key", 400);
             return okResponse();
         }
 
         if (method === "GET" && path === "/api/firmware/version") {
             const version = state.firmwareVersion ?? (await context.getVersion());
-            return jsonResponse({
+            return jsonResponse<FirmwareVersion>({
                 name: "OpenNeato",
                 version,
                 chip: "ESP32-C3",
@@ -822,7 +917,7 @@ function createMockApi(context) {
 
         if (method === "POST" && path === "/api/history/import") {
             const parsed = parseMultipartJsonlUpload(await request.bytes());
-            if (parsed.error) return errorResponse(parsed.error, parsed.status);
+            if ("error" in parsed) return errorResponse(parsed.error, parsed.status);
             const storedName = `${parsed.filename}.hs`;
             if (context.historySessions.has(storedName) || context.historySessions.has(parsed.filename)) {
                 return errorResponse("Session already exists", 409);
@@ -854,4 +949,5 @@ function createMockApi(context) {
     return { handle };
 }
 
-export { createMockApi };
+export type { MockContext, MockRequest, MockResponse, MockResult, Pose };
+export { createMockApi, parsePose };

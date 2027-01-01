@@ -1,4 +1,6 @@
-const SCENARIOS = {
+import type { ErrorData, SettingsData, UserSettingsData } from "../src/types.generated.ts";
+
+const SCENARIOS: Record<string, ScenarioOverride> = {
     ok: {},
     off: { offline: true },
     cls: { cleaning: true },
@@ -56,7 +58,7 @@ const SCENARIOS = {
     fhl: { faults: { historyListCorrupt: true } },
     wap: { wifiDisconnected: true },
     wnc: { wifiDisconnected: true, wifiNoCredentials: true },
-    wfo: { apFallbackOnDisconnect: false },
+    wfo: { settings: { apFallbackOnDisconnect: false } },
     fws: { faults: { wifiScan: true } },
     fwn: { faults: { wifiScanEmpty: true } },
     fwc: { faults: { wifiConnect: true } },
@@ -77,7 +79,9 @@ const SCENARIOS = {
     },
 };
 
-const DEFAULT_STATE = {
+// Simulated robot and bridge status. Fields whose type cannot be inferred from the literal (firmwareVersion, kind)
+// are declared on MockState below.
+const DEFAULT_ROBOT = {
     offline: false,
     fuelPercent: 85,
     chargingActive: false,
@@ -89,7 +93,6 @@ const DEFAULT_STATE = {
     uiState: "UIMGR_STATE_IDLE",
     robotState: "ST_C_Idle",
     hasError: false,
-    kind: "",
     errorCode: 200,
     errorMessage: "",
     displayMessage: "",
@@ -104,18 +107,23 @@ const DEFAULT_STATE = {
     manualBumperSideRight: false,
     manualStallFront: false,
     manualStallRear: false,
+    leftWheelPos: 0,
+    rightWheelPos: 0,
     midCleanRecharge: false,
     identifying: false,
     unsupported: false,
-    firmwareVersion: null,
     lidarLowQuality: false,
     lidarSlowRotation: false,
     lidarUnavailable: false,
+    wifiDisconnected: false,
+    wifiNoCredentials: false,
+    skipNextClean: false,
+};
+
+const DEFAULT_SETTINGS: SettingsData = {
     tz: "UTC0",
     logLevel: 0,
     apFallbackOnDisconnect: true,
-    wifiDisconnected: false,
-    wifiNoCredentials: false,
     syslogEnabled: false,
     syslogIp: "",
     wifiTxPower: 60,
@@ -134,20 +142,7 @@ const DEFAULT_STATE = {
     ntfyOnError: true,
     ntfyOnAlert: true,
     ntfyOnDocking: true,
-    buttonClick: true,
-    melodies: true,
-    warnings: true,
-    ecoMode: false,
-    intenseClean: false,
-    binFullDetect: true,
-    wallEnable: true,
-    wifi: true,
-    stealthLed: false,
-    filterChange: 2592000,
-    brushChange: 2592000,
-    dirtBin: 30,
     scheduleEnabled: true,
-    skipNextClean: false,
     autoRestartEnabled: false,
     autoRestartHour: 3,
     autoRestartMinute: 0,
@@ -196,6 +191,28 @@ const DEFAULT_STATE = {
     sched6Slot1On: false,
 };
 
+const DEFAULT_USER_SETTINGS: UserSettingsData = {
+    buttonClick: true,
+    melodies: true,
+    warnings: true,
+    ecoMode: false,
+    intenseClean: false,
+    binFullDetect: true,
+    wallEnable: true,
+    wifi: true,
+    stealthLed: false,
+    filterChange: 2592000,
+    brushChange: 2592000,
+    dirtBin: 30,
+};
+
+type MockState = typeof DEFAULT_ROBOT & {
+    firmwareVersion: string | null;
+    kind: ErrorData["kind"];
+    settings: SettingsData;
+    userSettings: UserSettingsData;
+};
+
 const DEFAULT_FAULTS = {
     actions: false,
     settings: false,
@@ -211,14 +228,27 @@ const DEFAULT_FAULTS = {
     wifiConnect: false,
 };
 
+type MockFaults = typeof DEFAULT_FAULTS;
+
+interface ScenarioOverride extends Partial<Omit<MockState, "settings" | "userSettings">> {
+    settings?: Partial<SettingsData>;
+    userSettings?: Partial<UserSettingsData>;
+    faults?: Partial<MockFaults>;
+}
+
+interface ScenarioState {
+    state: MockState;
+    faults: MockFaults;
+}
+
 const SCENARIO_COOKIE = "openneato_scenario";
 
-function normalizeScenario(scenario) {
+function normalizeScenario(scenario: string | null | undefined): string {
     return (scenario || "ok").trim() || "ok";
 }
 
-function parseCookies(cookieHeader = "") {
-    const cookies = {};
+function parseCookies(cookieHeader = ""): Record<string, string> {
+    const cookies: Record<string, string> = {};
     for (const part of cookieHeader.split(";")) {
         const [rawName, ...rawValue] = part.trim().split("=");
         if (!rawName) continue;
@@ -227,30 +257,46 @@ function parseCookies(cookieHeader = "") {
     return cookies;
 }
 
-function scenarioFromRequest(query = {}, cookieHeader = "") {
-    const queryScenario = typeof query.get === "function" ? query.get("scenario") : query.scenario;
-    return normalizeScenario(queryScenario || parseCookies(cookieHeader)[SCENARIO_COOKIE]);
+function scenarioFromRequest(query: URLSearchParams, cookieHeader = ""): string {
+    return normalizeScenario(query.get("scenario") || parseCookies(cookieHeader)[SCENARIO_COOKIE]);
 }
 
-function scenarioCookie(scenario) {
+function scenarioCookie(scenario: string): string {
     return `${SCENARIO_COOKIE}=${encodeURIComponent(normalizeScenario(scenario))}; Path=/; SameSite=Lax`;
 }
 
-function createScenarioState(scenario = "ok") {
-    const merged = {};
-    const mergedFaults = {};
+function createScenarioState(scenario = "ok"): ScenarioState {
+    const robot: Partial<Omit<MockState, "settings" | "userSettings">> = {};
+    const settings: Partial<SettingsData> = {};
+    const userSettings: Partial<UserSettingsData> = {};
+    const faults: Partial<MockFaults> = {};
 
     for (const key of scenario.split("|")) {
-        const s = SCENARIOS[key] || {};
-        const { faults, ...rest } = s;
-        Object.assign(merged, rest);
-        if (faults) Object.assign(mergedFaults, faults);
+        const {
+            settings: settingsOverride,
+            userSettings: userSettingsOverride,
+            faults: faultsOverride,
+            ...robotOverride
+        } = SCENARIOS[key] ?? {};
+        Object.assign(robot, robotOverride);
+        Object.assign(settings, settingsOverride);
+        Object.assign(userSettings, userSettingsOverride);
+        Object.assign(faults, faultsOverride);
     }
 
+    // Nested objects are copied so sessions never share (and mutate) the defaults.
     return {
-        state: { ...DEFAULT_STATE, ...merged },
-        faults: { ...DEFAULT_FAULTS, ...mergedFaults },
+        state: {
+            ...DEFAULT_ROBOT,
+            firmwareVersion: null,
+            kind: "",
+            ...robot,
+            settings: { ...DEFAULT_SETTINGS, ...settings },
+            userSettings: { ...DEFAULT_USER_SETTINGS, ...userSettings },
+        },
+        faults: { ...DEFAULT_FAULTS, ...faults },
     };
 }
 
+export type { MockFaults, MockState, ScenarioState };
 export { createScenarioState, SCENARIOS, scenarioCookie, scenarioFromRequest };
